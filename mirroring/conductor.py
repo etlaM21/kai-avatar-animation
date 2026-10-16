@@ -4,11 +4,11 @@ against every frame, transforms their output, and drives both Unreal
 Engine endpoints.
  
     Face -> Epic's stock "Live Link Face" UDP listener (port 11111),
-            via live_link_face_protocol.LiveLinkFaceEncoder. This side
+            via live_link.face.LiveLinkFaceEncoder. This side
             is fully working end to end.
     Pose -> our MediaPipeLiveLink plugin's OSC listener (default port 9001),
-            via live_link_pose_osc_protocol.LiveLinkPoseOSCEncoder.
-    Both go to this lane's own Live Link subjects (live_link_subjects.
+            via live_link.pose_osc.LiveLinkPoseOSCEncoder.
+    Both go to this lane's own Live Link subjects (live_link.subjects.
     LIVE_TRACKING), so the generated-motion lane can stream at the same time.
  
 Why one shared camera feeding both detectors, instead of two separate
@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import math
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -56,15 +57,21 @@ import cv2
 import mediapipe as mp
 import numpy as np
  
-from live_link_face_protocol import CHANNEL_ORDER as FACE_CHANNEL_ORDER
-from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves
+# live_link/ (shared by both lanes) sits at the module root, one level up; this file
+# is run from mirroring/, so the root is not on sys.path by itself.
+_MODULE_ROOT = str(Path(__file__).resolve().parent.parent)
+if _MODULE_ROOT not in sys.path:
+    sys.path.insert(0, _MODULE_ROOT)
+
+from live_link.face import CHANNEL_ORDER as FACE_CHANNEL_ORDER  # noqa: E402
+from live_link.face import LiveLinkFaceEncoder, head_rotation_to_curves  # noqa: E402
 # Disabled, kept on purpose: see CLAUDE.md, "head_pose_capture.py - disabled".
 # from head_pose_capture import HeadPoseCapture
 from mediapipe_holistic_capture import FaceFrame, HandsFrame, MediaPipeHolisticCapture
 from mediapipe_pose_capture import PoseFrame
 from pose_solver import BoneTransform, CalibrationState, PoseSolver
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder
-from live_link_subjects import LIVE_TRACKING
+from live_link.pose_osc import LiveLinkPoseOSCEncoder  # noqa: E402
+from live_link.subjects import LIVE_TRACKING  # noqa: E402
 from landmark_recorder import LandmarkRecorder
 
 # Tasks-API drawing helpers. The legacy mp.solutions namespace (and

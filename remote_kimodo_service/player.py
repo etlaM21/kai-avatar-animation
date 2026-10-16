@@ -23,9 +23,9 @@ from typing import Callable
 
 from procedural_animation.retarget import STREAMED_BONES, RetargetedMotion
 
-from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # read-only
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
-from live_link_subjects import PROCEDURAL_GEN
+from live_link.face import LiveLinkFaceEncoder, head_rotation_to_curves
+from live_link.pose_osc import LiveLinkPoseOSCEncoder
+from live_link.subjects import PROCEDURAL_GEN
 
 POSE_OSC_PORT = 9001         # conductor.py's defaults
 LIVE_LINK_FACE_PORT = 11111
@@ -34,7 +34,7 @@ LIVE_LINK_FACE_PORT = 11111
 class Sender:
     """What conductor.py sends: the pose over OSC, the head over Live Link Face
     (neutral blendshapes), but to the generated-motion lane's own Live Link subjects
-    (live_link_subjects.PROCEDURAL_GEN). dry_run sends nothing but counts."""
+    (live_link.subjects.PROCEDURAL_GEN). dry_run sends nothing but counts."""
 
     def __init__(self, pose_ip: str = "127.0.0.1", pose_port: int = POSE_OSC_PORT,
                  face_ip: str = "127.0.0.1", face_port: int = LIVE_LINK_FACE_PORT,

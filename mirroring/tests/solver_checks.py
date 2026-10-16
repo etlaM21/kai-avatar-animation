@@ -36,10 +36,11 @@ from scipy.spatial.transform import Rotation as R
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(1, str(ROOT.parent))   # the module root: live_link/
 
 from landmark_recorder import Landmark, load_recording, to_landmarks  # noqa: E402
-from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # noqa: E402
-from live_link_subjects import LIVE_TRACKING  # noqa: E402
+from live_link.face import LiveLinkFaceEncoder, head_rotation_to_curves  # noqa: E402
+from live_link.subjects import LIVE_TRACKING  # noqa: E402
 from mediapipe_pose_capture import PoseLandmark as P  # noqa: E402
 from pose_solver import (  # noqa: E402
     BIND_POSES, BONE_NAMES, FINGER_AIM, FINGER_CHAIN, FULL_CHAIN, PTS_TO_COMPONENT, ROOT_MAX_STEP_CM,
@@ -513,7 +514,7 @@ def check_occlusion_gating(rep: Report) -> None:
 
 # What a MetaHuman does with the Live Link Face head curves, as MEASURED on UE 5.8 by
 # tests/ue_head_probe.py --measure. Written out here, not imported from
-# live_link_face_protocol: checking the conversion against its own constants would
+# live_link.face: checking the conversion against its own constants would
 # pass by construction, the same way the thumb bug survived its own aim table.
 # Rotation in component space (X = character's left, Y = forward, Z = up), absolute:
 #   headYaw +1 -> -50 deg about Z, headPitch +1 -> +50 deg about X,

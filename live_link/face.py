@@ -99,7 +99,7 @@ class LiveLinkFaceEncoder:
     """Encodes a channel-name -> value dict into an Epic Live Link Face packet."""
 
     # name has no default on purpose: it is the lane's Live Link subject
-    # (live_link_subjects.py, LaneSubjects.face).
+    # (subjects.py, LaneSubjects.face).
     def __init__(self, name: str, fps: int = 60) -> None:
         self.name = name
         self.fps = fps

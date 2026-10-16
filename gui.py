@@ -37,9 +37,9 @@ Everything else - the conductor loop, the 60 Hz player, generation, the Spark he
 check, and every lane switch or stop that joins a thread - runs on its own thread and
 reports back through one event queue the main thread drains via root.after.
 
-Run with the module's venv interpreter, from this directory (the .task models are
-looked up relative to it):
-    ..\\venv\\Scripts\\python.exe gui.py
+Run with the module's venv interpreter, from the module root (the .task model is
+found in mirroring/ wherever you start it from):
+    .\\venv\\Scripts\\python.exe gui.py
 """
 from __future__ import annotations
 
@@ -60,25 +60,27 @@ from typing import Callable
 import cv2
 from PIL import Image, ImageTk
 
+# The live lane's flat modules (conductor, pose_solver, ...) import each other by name
+# from mirroring/; the shared live_link/ and the procedural lane sit here at the root,
+# which is on sys.path already (this file's own folder).
+MODULE_ROOT = Path(__file__).resolve().parent
+MIRRORING_DIR = MODULE_ROOT / "mirroring"
+if str(MIRRORING_DIR) not in sys.path:
+    sys.path.insert(0, str(MIRRORING_DIR))
+
 # Patched below, before any Conductor is constructed - draw_landmarks is
 # looked up as an attribute of this module object at call time, so patching
 # it here reaches conductor.py's calls too without touching that file.
 from mediapipe.tasks.python.vision import drawing_utils
 
-from conductor import Conductor, LIVE_LINK_FACE_PORT, POSE_OSC_PORT
+from conductor import Conductor, LIVE_LINK_FACE_PORT, POSE_OSC_PORT  # noqa: E402
 # Disabled, kept on purpose: see CLAUDE.md, "head_pose_capture.py - disabled".
 # from head_pose_capture import HeadPoseCapture
-from live_link_face_protocol import LiveLinkFaceEncoder  # read-only
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
-from live_link_subjects import LIVE_TRACKING
-from mediapipe_holistic_capture import MediaPipeHolisticCapture
-from pose_solver import ROOT_DEFAULT_FOV_DEG  # read-only: the root translation's default FOV
-
-# The procedural lane lives beside mirroring/, at the module root (its own
-# procedural_animation/__init__.py does the mirror image of this for mirroring/).
-MODULE_ROOT = Path(__file__).resolve().parent.parent
-if str(MODULE_ROOT) not in sys.path:
-    sys.path.insert(0, str(MODULE_ROOT))
+from live_link.face import LiveLinkFaceEncoder  # noqa: E402
+from live_link.pose_osc import LiveLinkPoseOSCEncoder  # noqa: E402
+from live_link.subjects import LIVE_TRACKING  # noqa: E402
+from mediapipe_holistic_capture import MediaPipeHolisticCapture  # noqa: E402
+from pose_solver import ROOT_DEFAULT_FOV_DEG  # noqa: E402  (read-only: the root translation's default FOV)
 
 from procedural_animation.procedural_conductor import (  # noqa: E402
     DEFAULT_SEED, Fetched, Lane, load_bvh_motion, parse_prompt,
@@ -112,7 +114,9 @@ FONT_MONO_BOLD = ("Consolas", 9, "bold")
 FONT_HEADER = ("Segoe UI", 9, "bold")
 FONT_TITLE = ("Segoe UI", 11, "bold")
 
-DEFAULT_HOLISTIC_MODEL = "holistic_landmarker.task"
+# Absolute, so the GUI works from any folder; conductor.py itself still looks it up
+# relative to where it is started (mirroring/).
+DEFAULT_HOLISTIC_MODEL = str(MIRRORING_DIR / "holistic_landmarker.task")
 
 # Smoothing sliders run 0 (raw) .. SMOOTHING_MAX; the smoothers take an EMA alpha,
 # which runs the other way. Never 1.0: that is alpha 0, a channel that never moves.

@@ -1,7 +1,7 @@
 """
 Offline checks for gui.py's lane switch - no camera, no Unreal, no Spark, no window.
 
-    ..\\venv\\Scripts\\python.exe tests\\gui_checks.py
+    .\\venv\\Scripts\\python.exe tests\\gui_checks.py      (from the module root)
 
 Both lanes send to the same ports (OSC 9001, Live Link Face 11111), so the GUI must
 never let them overlap. That rule lives in gui.LaneController; nothing else would
@@ -39,17 +39,17 @@ from types import SimpleNamespace
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+MODULE_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(MODULE_ROOT))
 
-import gui  # noqa: E402  (puts the module root on sys.path too)
+import gui  # noqa: E402  (puts mirroring/ on sys.path too)
 from gui import (  # noqa: E402
     CANCELLED, FAILED, GENERATING, PROMPT, READY, TRACKING, WAITING, GenerationWorker, Item, LaneController,
     generation_time_text, held_in_place, send_tracking_handoff,
 )
-from live_link_face_protocol import CHANNEL_ORDER  # noqa: E402
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # noqa: E402
-from live_link_subjects import LIVE_TRACKING  # noqa: E402
+from live_link.face import CHANNEL_ORDER  # noqa: E402
+from live_link.pose_osc import LiveLinkPoseOSCEncoder  # noqa: E402
+from live_link.subjects import LIVE_TRACKING  # noqa: E402
 from pose_solver import BoneTransform  # noqa: E402
 from procedural_animation.procedural_conductor import Lane  # noqa: E402
 from procedural_animation.retarget import STREAMED_BONES, Retargeter  # noqa: E402
@@ -60,7 +60,6 @@ from remote_kimodo_service.kimodo_client import KimodoClient  # noqa: E402
 from remote_kimodo_service.kimodo_contract import GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
 
-MODULE_ROOT = ROOT.parent
 REAL_FIXTURE = MODULE_ROOT / "procedural_animation" / "tests" / "fixtures" / "kimodo_real_turn_around_2s.npz"
 
 
@@ -291,7 +290,7 @@ def check_handoff_packets(rep: Report) -> None:
     rep.check(len(args) == 421 and args[0] == 0.0 and args[1] == 0.0 and abs(args[1 + 7 * 59] - 59.0) < 1e-6,
               f"pose: {len(args)} floats, present={args[0]}, the last sent pose in send order")
     # Literal names, not the constants: the handoff must land on the live lane's
-    # subjects, whatever live_link_subjects.py says.
+    # subjects, whatever live_link/subjects.py says.
     rep.check(pose_msg.address == "/kai/pose/Kai_LiveTracking", f"pose: OSC address {pose_msg.address!r}")
     rep.check(b"Kai_LiveTracking_Face" in face and b"Kai_ProceduralGen" not in face,
               "face: subject Kai_LiveTracking_Face")

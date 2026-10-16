@@ -35,7 +35,7 @@ meet at a single seam, a list of 60 Manny `BoneTransform`s per frame plus a head
 rotation, and everything downstream of that seam is shared. Everything below
 describes what is actually implemented, not what is planned. Both lanes send to the
 same ports but each to its own Live Link subjects (2026-10-16; names in
-`live_link_subjects.py`, see CLAUDE.md, "Live Link subjects per lane"), so
+`live_link\subjects.py` at the module root, see CLAUDE.md, "Live Link subjects per lane"), so
 `conductor.py` and `procedural_conductor` may run at the same time; Unreal picks or
 mixes the subjects. Inside the GUI it is still one lane at a time (§2, the lane switch).
 
@@ -69,10 +69,10 @@ webcam (cv2, MJPG, up to 4K)
      │     │                           + PoseSolver.head_rotation (face channel)
      │     └─ PoseSolver.solve_hands(pose_lm, L_hand, R_hand)    → 19+19 finger bones
      │          │
-     │          └─ live_link_pose_osc_protocol.py → OSC /kai/pose/Kai_LiveTracking, UDP 9001
+     │          └─ live_link\pose_osc.py → OSC /kai/pose/Kai_LiveTracking, UDP 9001
      │               └─ MediaPipeLiveLink (UE5 C++ ILiveLinkSource - see §5)
      │
-     └─ live_link_face_protocol.py     Holistic blendshapes + head curves from
+     └─ live_link\face.py              Holistic blendshapes + head curves from
            │                           head_rotation_to_curves(PoseSolver.head_rotation)
            └─ UDP 11111 (raw, not OSC) → Epic's stock "Live Link Face" plugin
 ```
@@ -90,7 +90,7 @@ order or field names.
 
 - **Face → UDP 11111.** Not OSC - Epic's own proprietary 61-float packet (the
   same one the iOS Live Link Face app emits), reimplemented in
-  `live_link_face_protocol.py`. 52 ARKit blendshapes + headYaw/Pitch/Roll + 6
+  `live_link\face.py`. 52 ARKit blendshapes + headYaw/Pitch/Roll + 6
   always-zero eye-rotation channels (MediaPipe gives eye-look blendshapes, not
   a separate eye bone rotation). Consumed by the stock Live Link Face plugin -
   zero custom UE code on this side. On a MetaHuman these head curves are the
@@ -167,10 +167,11 @@ above the shoulders and the Body/Face joint distance. A ratio far from 1.00 mean
 something overwrites bone translations (§6.3). `--inspect --no-stream` sends nothing
 and inspects whatever is driving the character right now. Reads only.
 
-Or drive both lanes from a GUI instead of the terminal (from `mirroring\`):
+Or drive both lanes from a GUI instead of the terminal (from the module root; `gui.py`
+and the shared `live_link\` encoders live there, not in `mirroring\`):
 
 ```powershell
-..\venv\Scripts\python.exe gui.py
+.\venv\Scripts\python.exe gui.py
 ```
 
 ### GUI control surface (`gui.py`)
@@ -277,7 +278,7 @@ player's present=0 to `Kai_ProceduralGen`):
   webcam restarts only if it was running when you left.
 - **A sender that will not stop blocks the switch** (2 s), and the tab flips back with
   a message - never two senders at once. All of this runs off the Tk thread;
-  `tests\gui_checks.py` checks it offline (§9.13).
+  `tests\gui_checks.py` (module root) checks it offline (§9.13).
 
 ### Orphaned files, kept but not live
 
@@ -633,8 +634,8 @@ network can reach it. `-L` makes that port appear on the laptop as `127.0.0.1:87
 carried inside the SSH connection. After the password it prints nothing; that is the
 working state. `curl.exe -s http://127.0.0.1:8765/health` checks the whole chain.
 
-**On the laptop, play** - either in the GUI (`..\venv\Scripts\python.exe gui.py` from
-`mirroring\`, Prompt tab; it stops the webcam lane itself), or from the command line
+**On the laptop, play** - either in the GUI (`.\venv\Scripts\python.exe gui.py` from
+the module root, Prompt tab; it stops the webcam lane itself), or from the command line
 (from the module root; stop `conductor.py` first):
 
 ```powershell
@@ -966,8 +967,8 @@ No GPU, no Spark, no engine; 56 checks, exit code 1 on any failure. As in
 replace the Spark for offline REPL or GUI work:
 `.\venv\Scripts\python.exe -m remote_kimodo_service.fake_kimodo_server --delay 3`.
 
-The GUI's lane switch has its own offline checks (26, from `mirroring\`):
-`..\venv\Scripts\python.exe tests\gui_checks.py` - no overlap between the lanes'
+The GUI's lane switch has its own offline checks (28, from the module root):
+`.\venv\Scripts\python.exe tests\gui_checks.py` - no overlap between the lanes'
 packets across Tracking → Prompt → Tracking, a hung webcam thread blocks the switch, a
 generation in flight lands in the cache unplayed, the exact handoff packets over real
 UDP, queue editing and player restart, the generation-time text.

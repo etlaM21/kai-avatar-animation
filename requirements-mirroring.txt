@@ -1,5 +1,5 @@
-# Live lane (mirroring/): conductor.py, pose_solver.py, the capture and protocol modules,
-# tests/solver_checks.py. Python >= 3.12.
+# Live lane (mirroring/): conductor.py, pose_solver.py, the capture modules,
+# tests/solver_checks.py; and the shared live_link/ encoders (python-osc, scipy). Python >= 3.12.
 # Pinned to the versions every acceptance test passed with on 2026-10-09.
 
 mediapipe==1.0.1

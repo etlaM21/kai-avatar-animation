@@ -84,7 +84,7 @@ tailnet allows that port; the tunnel always works where SSH works.)
 
 ## 3. Play
 
-In the GUI - from `mirroring\`, `..\venv\Scripts\python.exe gui.py`, then the **Prompt**
+In the GUI - from the repo root, `.\venv\Scripts\python.exe gui.py`, then the **Prompt**
 tab (it stops the webcam lane itself; queue, history, cache library, Spark indicator,
 generation time per clip). Or from the command line, from the repo root
 (`kai-avatar-animation`):

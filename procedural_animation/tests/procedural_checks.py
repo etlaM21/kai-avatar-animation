@@ -70,7 +70,7 @@ from procedural_animation.source_skeletons import (  # noqa: E402
     SOMA77_TPOSE_BVH, load_soma77, to_standard_convention,
 )
 from pose_solver import BONE_NAMES, FINGER_BONE_NAMES, FINGER_CHAIN, FULL_CHAIN, ue_rotator_to_dict  # noqa: E402
-from live_link_face_protocol import HEAD_DEG_PER_UNIT, head_rotation_to_curves  # noqa: E402
+from live_link.face import HEAD_DEG_PER_UNIT, head_rotation_to_curves  # noqa: E402
 from procedural_animation.procedural_conductor import Lane, parse_prompt  # noqa: E402
 from remote_kimodo_service import kimodo_contract as contract  # noqa: E402
 from remote_kimodo_service.clip_cache import ClipCache  # noqa: E402
@@ -419,7 +419,7 @@ def check_change_of_basis(rt: Retargeter, rep: Report) -> None:
 def head_channel_error(motion: RetargetedMotion, rest_head: R) -> float:
     """Worst angle, over the clip, between the head the face curves put on the
     MetaHuman and the head the streamed body pose puts on Manny (independent FK).
-    The decode inverts the measured behaviour stated in live_link_face_protocol:
+    The decode inverts the measured behaviour stated in live_link.face:
     float32 on the wire, HEAD_DEG_PER_UNIT per unit, composed pitch * roll * yaw,
     headYaw + = -Z, headPitch + = +X, headRoll + = -Y."""
     _pos, glob = manny_fk_full(motion)
@@ -461,7 +461,7 @@ def check_wire(rt: Retargeter, rep: Report) -> None:
     # FINGER_BONE_NAMES filtered by side (pose_solver._solve_one_hand).
     expected = (list(BONE_NAMES) + [n for n in FINGER_BONE_NAMES if n.endswith("_l")]
                 + [n for n in FINGER_BONE_NAMES if n.endswith("_r")])
-    # Literal names, not live_link_subjects' constants: generated motion must land on its
+    # Literal names, not live_link.subjects' constants: generated motion must land on its
     # own subjects, never on the webcam lane's (Kai_LiveTracking).
     rep.check(capture.address == "/kai/pose/Kai_ProceduralGen", f"OSC address {capture.address!r}")
     rep.check(sender.face_encoder.name == "Kai_ProceduralGen_Face",

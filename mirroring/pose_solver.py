@@ -497,7 +497,7 @@ class PoseSolver:
         self._last_face_rot: R | None = None
         # The head's rotation off the rig's rest head in component space, TORSO
         # INCLUDED, as of the last solve() with a body - the Live Link Face channel's
-        # source (live_link_face_protocol.head_rotation_to_curves). None until then.
+        # source (live_link.face.head_rotation_to_curves). None until then.
         # Neutral is the same as the body stream's: after calibration the head sits in
         # line with the torso, so this equals the torso's own rotation, not identity.
         self.head_rotation: R | None = None

@@ -9,7 +9,7 @@ Two motion lanes, one seam:
 - **Procedural lane (Phase 1 working, 2026-10-07):** a prompt typed on Windows → NVIDIA
   Kimodo on the DGX Spark → NPZ clip → cache + retarget on Windows → the same OSC 9001 /
   UDP 11111 encoders → Manny → MetaHuman. Verified driving the MetaHuman (`55a284d`).
-- **One GUI for both (2026-10-09):** `mirroring\gui.py`, a Tracking tab and a Prompt tab;
+- **One GUI for both (2026-10-09):** `gui.py` (module root since 2026-10-16), a Tracking tab and a Prompt tab;
   switching tabs switches which lane sends (see "gui.py").
 
 The documents, and what each one is for:
@@ -65,15 +65,22 @@ The procedural lane runs from the module root as modules:
 .\venv\Scripts\python.exe procedural_animation\tests\procedural_checks.py
 ```
 
-The live lane and the GUI run **from `mirroring\`** (the `.task` models are looked up
-relative to the working directory, and `conductor.py` is not edited without Malte's
-approval - the one approved edit so far is the root translation, see Open items):
+The GUI and its checks run from the module root too (the GUI finds the `.task` model in
+`mirroring\` by itself):
 
 ```powershell
-..\venv\Scripts\python.exe gui.py
+.\venv\Scripts\python.exe gui.py
+.\venv\Scripts\python.exe tests\gui_checks.py
+```
+
+The live lane runs **from `mirroring\`** (the `.task` models are looked up relative to the
+working directory, and `conductor.py` is not edited without Malte's approval - approved
+so far: the root translation, and on 2026-10-16 the Live Link subjects and the
+`live_link\` imports, see Open items):
+
+```powershell
 ..\venv\Scripts\python.exe conductor.py --debug --camera 1
 ..\venv\Scripts\python.exe tests\solver_checks.py
-..\venv\Scripts\python.exe tests\gui_checks.py
 ```
 
 In the debug window: `c` calibrates, `Esc` quits.
@@ -85,8 +92,12 @@ needs torch/CUDA runs on the Spark, in its own venv (`remote_kimodo_service\requ
 
 ```
 README.md, CLAUDE.md, TODO.md, *_FINDINGS/_Findings.md, requirements*.txt, venv\ (untracked)
-mirroring\              live lane + gui.py; flat modules that import each other by name
-  ├─ tests\             solver_checks.py, gui_checks.py, ue_head_probe.py
+gui.py                  the one GUI, both lanes (shared, so at the root)
+tests\                  gui_checks.py (the GUI's lane switch)
+live_link\              shared by both lanes: subjects.py (the Live Link subject names),
+                        pose_osc.py (pose → OSC 9001), face.py (Live Link Face → UDP 11111)
+mirroring\              live lane only; flat modules that import each other by name
+  ├─ tests\             solver_checks.py, ue_head_probe.py
   ├─ recordings\        raw landmark captures (+ trims.json)
   └─ *.task             MediaPipe models (holistic_landmarker.task is untracked: download link
                         in mediapipe_holistic_capture.py)
@@ -102,6 +113,12 @@ _old\                   archived, never edited or imported - see _old\README.md
 
 No live-lane module may move into a package: they import each other as top-level
 modules, and moving one means editing `conductor.py` / `pose_solver.py` imports.
+**Rule (Malte, 2026-10-16): each lane's folder holds only that lane's code; code both
+lanes use sits at the module root** (`gui.py`, `tests\gui_checks.py`, `live_link\`).
+How the folders find each other: `conductor.py` puts the module root on `sys.path`
+(for `live_link`); `gui.py` and `procedural_animation\__init__.py` put `mirroring\` on
+it (for `conductor`, `pose_solver`); `live_link\` imports nothing from either lane at
+run time (`BoneTransform` is a type hint only).
 
 ## Architecture
 
@@ -118,8 +135,8 @@ webcam (cv2, MJPG, up to 4K)
      ├─ head_pose_capture.py            DISABLED — commented out, see below
      ├─ pose_solver.py        pure math: landmarks in, 60 BoneTransforms out
      │    │                   ALSO the single source of head orientation
-     │    ├─ live_link_pose_osc_protocol.py  → OSC 9001 → MediaPipeLiveLink (UE5)
-     │    └─ live_link_face_protocol.py      → UDP 11111 (Epic's Live Link Face)
+     │    ├─ live_link\pose_osc.py  → OSC 9001 → MediaPipeLiveLink (UE5)
+     │    └─ live_link\face.py      → UDP 11111 (Epic's Live Link Face)
      │                                          blendshapes + head yaw/pitch/roll
      └─ landmark_recorder.py            optional --record dump for offline checks
 ```
@@ -163,7 +180,7 @@ Manny AnimBP, IK Retargeter, `ABP_Face`) is reused untouched.
   loop player; `procedural_animation/procedural_conductor.py` is the CLI
   (`procedural_conductor_bvh.py` is the frozen Phase 0 copy, BVH only, do not extend).
   Deliberately plain playback for now (see Procedural CLI); chaining deferred.
-- GUI front end (2026-10-09, `ae35a1d`): the Prompt tab in `mirroring\gui.py` drives the
+- GUI front end (2026-10-09, `ae35a1d`): the Prompt tab in `gui.py` drives the
   same pieces as the CLI (one generation thread, the cache, `LoopPlayer`) - see "gui.py".
   Run for real with the Spark and Unreal on 2026-10-13 (Prompt tab); the lane switch
   with the camera is still open.
@@ -545,7 +562,7 @@ are reports. Any solver change must keep all asserted checks passing.
 2d. **Ground locking** — bind pelvis height preserved, foot stays on the floor through
     a crouch, `ground_lock=False` still ignores it.
 2e. **Face-channel head round-trip** — synthetic head pose through the solver and out
-    through `live_link_face_protocol`, recovered to the same yaw/pitch/roll, including
+    through `live_link\face.py`, recovered to the same yaw/pitch/roll, including
     frames with a **turned torso**.
 2f. **Not-zero regression** — the face channel's head values vary on a recording with
     head motion.
@@ -593,7 +610,7 @@ fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in
 ### GUI lane switch
 
 ```powershell
-..\venv\Scripts\python.exe tests\gui_checks.py      # from mirroring\
+.\venv\Scripts\python.exe tests\gui_checks.py      # from the module root
 ```
 
 Offline, no camera, no Unreal, no Spark, no window: the real `LaneController`,
@@ -772,7 +789,7 @@ What this answers for our open items:
   open).** Both lanes send on the same ports, each to its own subjects; Unreal chooses
   or mixes them (AnimBP subject variable, or two *Live Link Pose* nodes → *Layered blend
   per bone*, which could take over the Phase 3 mixer). The names live in one place,
-  `mirroring\live_link_subjects.py`; both encoders take the subject as a required
+  `live_link\subjects.py`; both encoders take the subject as a required
   argument (no default, so a sender cannot land on another lane's subject):
 
   | Lane | Pose OSC address (UDP 9001) | Pose subject | Face subject (UDP 11111) |

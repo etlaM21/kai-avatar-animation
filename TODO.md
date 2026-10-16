@@ -103,11 +103,11 @@ Still open below: everything that involves the **Tracking tab** and the lane swi
 ssh -N -L 8765:127.0.0.1:8765 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
-- [ ] The GUI, in another window. It must run from `mirroring\`:
+- [ ] The GUI, in another window, from the module root:
 
 ```powershell
-cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation\mirroring
-..\venv\Scripts\python.exe gui.py
+cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation
+.\venv\Scripts\python.exe gui.py
 ```
 
 - [ ] Check, by eye in Unreal:
@@ -151,9 +151,9 @@ py -3.12 -m venv venv
 ```powershell
 cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation
 .\venv\Scripts\python.exe procedural_animation\tests\procedural_checks.py
+.\venv\Scripts\python.exe tests\gui_checks.py
 cd mirroring
 ..\venv\Scripts\python.exe tests\solver_checks.py
-..\venv\Scripts\python.exe tests\gui_checks.py
 ```
 
 ## 5. Still open from before (unchanged)

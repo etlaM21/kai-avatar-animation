@@ -228,8 +228,8 @@ downstream is reused untouched:
                                             └───────────────┬───────────────────────────┘
                                                             │ imports, unchanged:
                                   pose_solver (FULL_CHAIN, BIND_*, FINGER_CHAIN, BoneTransform)
-                                  live_link_pose_osc_protocol.LiveLinkPoseOSCEncoder  → OSC 9001
-                                  live_link_face_protocol.{LiveLinkFaceEncoder,
+                                  live_link.pose_osc.LiveLinkPoseOSCEncoder  → OSC 9001
+                                  live_link.face.{LiveLinkFaceEncoder,
                                                            head_rotation_to_curves} → UDP 11111
 ```
 

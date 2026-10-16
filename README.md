@@ -25,7 +25,7 @@ prompt ─► Kimodo (Spark) ─► retarget┘                         └─�
 |---|---|
 | Live lane (webcam) | works: body, fingers, face, head, **root translation** (new) |
 | Generated lane (Kimodo) | works: prompts, cache, queue, loop; plain playback (hard cuts) |
-| GUI | `mirroring\gui.py`, one tab per lane; the tab decides who sends |
+| GUI | `gui.py` (module root), one tab per lane; the tab decides who sends |
 | MetaHuman in Unreal | works **in Play mode (PIE)** with the setup below - not yet in the plain editor viewport |
 
 ## Run it
@@ -37,11 +37,11 @@ py -3.12 -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Then, from `mirroring\` (the MediaPipe models are looked up there):
+Then:
 
 ```powershell
-cd mirroring
-..\venv\Scripts\python.exe gui.py                           # the GUI, both lanes
+.\venv\Scripts\python.exe gui.py                            # the GUI, both lanes
+cd mirroring                                                # (the MediaPipe models are looked up there)
 ..\venv\Scripts\python.exe conductor.py --debug --camera 1  # webcam lane only, no GUI
 ```
 
@@ -53,9 +53,9 @@ Offline checks (no camera, Unreal or Spark needed):
 
 ```powershell
 .\venv\Scripts\python.exe procedural_animation\tests\procedural_checks.py
+.\venv\Scripts\python.exe tests\gui_checks.py
 cd mirroring
 ..\venv\Scripts\python.exe tests\solver_checks.py
-..\venv\Scripts\python.exe tests\gui_checks.py
 ```
 
 ## Unreal: the setup that works, and why only in Play

@@ -53,9 +53,10 @@ from scipy.spatial.transform import Rotation as R
 from solver_checks import SYNTH_FRAME, comp_to_landmark, fk_body, landmarks_to_comp, synth_face, synth_pose
 
 from conductor import LIVE_LINK_FACE_PORT, POSE_OSC_PORT
-from live_link_face_protocol import LiveLinkFaceEncoder
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder
-from live_link_subjects import LIVE_TRACKING
+# live_link/ is on sys.path through solver_checks (imported above).
+from live_link.face import LiveLinkFaceEncoder
+from live_link.pose_osc import LiveLinkPoseOSCEncoder
+from live_link.subjects import LIVE_TRACKING
 from mediapipe_pose_capture import PoseLandmark as P
 from pose_solver import BoneTransform, PoseSolver
 

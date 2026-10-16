@@ -39,9 +39,9 @@ from .bvh_reader import read_bvh
 from .retarget import STREAMED_BONES, Retargeter, RetargetedMotion
 from .source_skeletons import load_soma77, to_standard_convention
 
-from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # read-only
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
-from live_link_subjects import PROCEDURAL_GEN  # read-only
+from live_link.face import LiveLinkFaceEncoder, head_rotation_to_curves  # read-only
+from live_link.pose_osc import LiveLinkPoseOSCEncoder  # read-only
+from live_link.subjects import PROCEDURAL_GEN  # read-only
 
 POSE_OSC_PORT = 9001         # conductor.py's defaults
 LIVE_LINK_FACE_PORT = 11111

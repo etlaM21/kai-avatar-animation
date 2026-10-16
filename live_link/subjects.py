@@ -32,5 +32,5 @@ class LaneSubjects:
         return self.pose + "_Face"
 
 
-LIVE_TRACKING = LaneSubjects(pose="Kai_LiveTracking")    # webcam lane (conductor.py)
-PROCEDURAL_GEN = LaneSubjects(pose="Kai_ProceduralGen")  # generated-motion lane (player)
+LIVE_TRACKING = LaneSubjects(pose="Kai_LiveTracking")    # webcam lane (mirroring/conductor.py)
+PROCEDURAL_GEN = LaneSubjects(pose="Kai_ProceduralGen")  # generated-motion lane (remote_kimodo_service/player.py)
