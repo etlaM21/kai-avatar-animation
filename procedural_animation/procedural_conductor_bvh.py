@@ -41,6 +41,7 @@ from .source_skeletons import load_soma77, to_standard_convention
 
 from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # read-only
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
+from live_link_subjects import PROCEDURAL_GEN  # read-only
 
 POSE_OSC_PORT = 9001         # conductor.py's defaults
 LIVE_LINK_FACE_PORT = 11111
@@ -93,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{args.bvh.name} ({convention} convention): {motion.num_frames} frames @ {motion.fps:.1f} fps "
           f"({motion.duration_s:.2f} s), retargeted in {time.perf_counter() - t0:.2f} s")
 
-    pose_encoder = None if args.dry_run else LiveLinkPoseOSCEncoder(ip=args.pose_ip, port=args.pose_port)
-    face_encoder = LiveLinkFaceEncoder(fps=int(round(args.rate)))
+    pose_encoder = None if args.dry_run else LiveLinkPoseOSCEncoder(PROCEDURAL_GEN.pose, ip=args.pose_ip, port=args.pose_port)
+    face_encoder = LiveLinkFaceEncoder(name=PROCEDURAL_GEN.face, fps=int(round(args.rate)))
     face_socket = None if (args.dry_run or args.no_face) else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     face_target = (args.face_ip, args.face_port)
     if not args.dry_run:

@@ -33,10 +33,11 @@ Drive a character from two independent motion sources at once:
 Both reach the same character through one coherent custom Live Link pipeline: they
 meet at a single seam, a list of 60 Manny `BoneTransform`s per frame plus a head
 rotation, and everything downstream of that seam is shared. Everything below
-describes what is actually implemented, not what is planned. Run one lane at a
-time: both send to the same ports and, for now, the same Live Link subjects.
-(Decided 2026-10-16: both lanes may send at the same time, each to its own subject on
-the same ports; not built yet - see CLAUDE.md, "Live Link subjects per lane".)
+describes what is actually implemented, not what is planned. Both lanes send to the
+same ports but each to its own Live Link subjects (2026-10-16; names in
+`live_link_subjects.py`, see CLAUDE.md, "Live Link subjects per lane"), so
+`conductor.py` and `procedural_conductor` may run at the same time; Unreal picks or
+mixes the subjects. Inside the GUI it is still one lane at a time (§2, the lane switch).
 
 ## 2. Current pipeline (live lane)
 
@@ -68,7 +69,7 @@ webcam (cv2, MJPG, up to 4K)
      │     │                           + PoseSolver.head_rotation (face channel)
      │     └─ PoseSolver.solve_hands(pose_lm, L_hand, R_hand)    → 19+19 finger bones
      │          │
-     │          └─ live_link_pose_osc_protocol.py → OSC /mediapipe/pose, UDP 9001
+     │          └─ live_link_pose_osc_protocol.py → OSC /kai/pose/Kai_LiveTracking, UDP 9001
      │               └─ MediaPipeLiveLink (UE5 C++ ILiveLinkSource - see §5)
      │
      └─ live_link_face_protocol.py     Holistic blendshapes + head curves from
@@ -104,7 +105,8 @@ order or field names.
   rotation (torso included). Smoothed with the pose alpha, so it can't lag the
   body stream by a different amount, and held independently of the
   blendshapes, so a face-mesh dropout doesn't freeze it.
-- **Pose + hands → OSC `/mediapipe/pose`, UDP 9001.** One message per frame:
+- **Pose + hands → OSC `/kai/pose/<Subject>`, UDP 9001** (`Kai_LiveTracking` for this
+  lane; the plugin makes one Live Link subject per name). One message per frame:
   `[present (1.0/0.0), then 7 floats per bone (position x/y/z, rotation
   x/y/z/w)]` for all 60 bones (22 body + 19 left-hand + 19 right-hand,
   fixed order) = `1 + 60*7 = 421` floats, **always** that length - even while
@@ -176,9 +178,9 @@ Or drive both lanes from a GUI instead of the terminal (from `mirroring\`):
 One Tkinter window with two tabs, and **the tab is the lane switch**: the Tracking tab
 is the webcam lane, the Prompt tab the generated-motion lane (§9), and only the lane
 whose tab shows may send to 9001/11111. A strip along the bottom always says who is
-sending, to where. (2026-10-16: the one-sender rule is lifted by decision - both lanes
-will send at once, each to its own Live Link subject. Until that is built, the switch
-below is what the code does.) The GUI reimplements no tracking, solving, retargeting or network
+sending, to where. (2026-10-16: the one-sender rule is lifted by decision, and each lane
+now has its own Live Link subjects; letting both send at once inside the GUI is a later
+step. Until then, the switch below is what the code does.) The GUI reimplements no tracking, solving, retargeting or network
 logic: it drives a `Conductor` through its constructor and public attributes, and the
 procedural lane through the same pieces the CLI uses. `python conductor.py --debug
 --camera 1` and `procedural_conductor` keep working exactly as before.
@@ -262,8 +264,8 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
 
 #### The lane switch
 
-As built (before the 2026-10-16 decision to let both lanes send at once on their own
-subjects):
+As built (one lane at a time; the Tracking handoff goes to `Kai_LiveTracking`, the
+player's present=0 to `Kai_ProceduralGen`):
 
 - **Tracking → Prompt:** the conductor is stopped and joined (camera released). Then one
   handoff: its last pose with present=0 (Conductor sends nothing when it stops) and a
@@ -285,10 +287,8 @@ subjects):
   but it is the seed of the face-crop experiment (§10): run on a crop around
   the pose-derived head, it would recover `output_facial_transformation_matrixes`,
   the one thing Holistic can't provide.
-- `mediapipe_pose_osc_protocol.py` - imported by `conductor.py` but only
-  reachable through dead code (a `'''...'''`-quoted block after an unconditional
-  `return`-equivalent). Predates `pose_solver.py`/OSC-bone-transform encoding.
-  Stays here: the import runs at load, so archiving it means editing `conductor.py`.
+- `mediapipe_pose_osc_protocol.py` - archived to `_old\mirroring\` on 2026-10-16,
+  together with the dead code in `conductor.py` that was its only user.
 - Archived to `_old\mirroring\` on 2026-10-09 (see `_old\README.md`):
   `live_link_pose_json_protocol.py` (imported nowhere), `pose_landmarker_full.task`
   (loaded by nothing) and the stale `ue_plugin/` copy - the plugin is built from
@@ -315,8 +315,8 @@ Not a universal "OSC beats JSON" claim:
    (now `_old/pipeline-network-osc/`) - standardizing the pose lane on OSC meant one parser
    in the plugin instead of two. As built, the generated-motion lane (§9) does not
    stream from the GPU machine at all: it retargets on Windows and sends the very
-   same `/mediapipe/pose` packet as the webcam lane, so the plugin has exactly one
-   format to parse.
+   same 421-float packet as the webcam lane (to its own subject, `/kai/pose/
+   Kai_ProceduralGen`), so the plugin has exactly one format to parse.
 2. **Ecosystem compatibility** - OSC is the common language of
    real-time/show-control tooling (lighting, TouchDesigner, etc.), which may
    matter for a live theatrical context later.
@@ -344,10 +344,12 @@ originally sketched here:
   this doc described incoming quaternions as bind-pose deltas composed in
   C++ - that's not what got built, and not what `pose_solver.py`'s own history
   found correct either; see its module docstring.)
-- **Multiple Subjects per Source, auto-created:** `CreateSubject` is idempotent
-  via a `TSet` + critical section, matching the original plan - this is how a
-  future Kimodo/SOMA subject would coexist with `MediaPipePose` under the same
-  Source.
+- **Multiple Subjects per Source, auto-created:** the subject name is the OSC
+  address after `/kai/pose/` (no `/` allowed); `CreateSubject` is idempotent via a
+  `TSet` + critical section. This is how `Kai_LiveTracking` and `Kai_ProceduralGen`
+  coexist under one Source (2026-10-16); a new lane needs no plugin change.
+- **Listens on `127.0.0.1` only** (2026-10-16; was all interfaces): the senders always
+  run on this machine.
 - **Tracking-valid flag** carried via `FLiveLinkSkeletonStaticData::PropertyNames`
   + `FLiveLinkAnimationFrameData::PropertyValues` (`"present"`), not a fake bone.
 - **Target skeleton is Manny, not a MetaHuman directly** - bone names/parents
@@ -375,8 +377,8 @@ The AnimBPs are the Blueprint's **component defaults**, and they are the right o
 
 | Component | AnimBP | What it does |
 |---|---|---|
-| `MannySource` (hidden) | `SKM_Manny_Simple_LiveLink` | Live Link Pose, subject `MediaPipePose`, onto Manny 1:1 |
-| `Body` | **`MH_LiveLink_Retarget-Manny`** (`/Game/`, K.ai's own) | retargets `MannySource` onto the MetaHuman with Epic's `RTG_MH_IKRig` (MetaHumanCharacter plugin) - the MetaHuman keeps **its own bone lengths**. Also holds the **face**: a Live Link Pose node with subject `PythonConductor_Face` (curves only) and *Evaluate Pose Asset* `PA_MetaHuman_ARKit_Mapping` (ARKit's 52 curves → the MetaHuman's `CTRL_expressions_*` controls). References `CR_Distortion` too |
+| `MannySource` (hidden) | `SKM_Manny_Simple_LiveLink` | Live Link Pose, subject `Kai_LiveTracking` (was `MediaPipePose` until 2026-10-16), onto Manny 1:1 |
+| `Body` | **`MH_LiveLink_Retarget-Manny`** (`/Game/`, K.ai's own) | retargets `MannySource` onto the MetaHuman with Epic's `RTG_MH_IKRig` (MetaHumanCharacter plugin) - the MetaHuman keeps **its own bone lengths**. Also holds the **face**: a Live Link Pose node with subject `Kai_LiveTracking_Face` (was `PythonConductor_Face`; curves only) and *Evaluate Pose Asset* `PA_MetaHuman_ARKit_Mapping` (ARKit's 52 curves → the MetaHuman's `CTRL_expressions_*` controls). References `CR_Distortion` too |
 | `Face` | `ABP_Face` (Epic's) | copies the Body's pose and curves (so the expressions arrive from the Body); the mesh's own post-process `ABP_Face_PostProcess` runs RigLogic |
 | `SkeletalMesh` (outfit) | none | leader pose = `Body` |
 
@@ -896,7 +898,8 @@ the player's queue.
   Those layers come next (§10). Before the first clip arrives nothing is sent.
   One-shot mode plays its clip once (or loops with `--loop`) and exits.
 - **Sending** (`Sender`, the same encoders `conductor.py` uses, imported read-only):
-  - **Pose → OSC `/mediapipe/pose`, UDP 9001:** `present = 1.0`, then for each of
+  - **Pose → OSC `/kai/pose/Kai_ProceduralGen`, UDP 9001** (face: subject
+    `Kai_ProceduralGen_Face`): `present = 1.0`, then for each of
     the 60 bones position x/y/z + rotation x/y/z/w = **421 floats**, always. The pelvis
     carries the retargeted root position; every other body bone its bind offset
     (`pose_solver.BIND_POSITIONS`), every finger its rig offset (`FINGER_CHAIN`).
@@ -953,7 +956,7 @@ No GPU, no Spark, no engine; 56 checks, exit code 1 on any failure. As in
 | 2 | Direction truth on all 243 Kimodo BVH clips (both conventions), every frame |
 | 3 | Change of basis: walk +Z → Manny +Y; a left turn faces +X (an inverted rotation would face −X); left arm raise lifts `upperarm_l` only |
 | 4 | Head channel: the Live Link Face curves decode to the sent body's head, every frame |
-| 5 | Wire format: `/mediapipe/pose`, 421 floats, conductor.py's bone order |
+| 5 | Wire format: the player's `/kai/pose/Kai_ProceduralGen` and face subject `Kai_ProceduralGen_Face`, 421 floats, conductor.py's bone order |
 | 5b | Player, real time: loops, hand-over at the end of a pass, 421-float packets, present 1 → 0 on stop, ~60 Hz; `clear_pending()` returns the queue in order while the current clip keeps playing |
 | 6 | Client resilience against stub servers: refused, accept-and-close, timeout, HTTP 500, malformed NPZ; nothing cached, the player keeps sending; a cache hit never touches the network; prompt options; `fetch_detailed()` reports timings + cache file on a miss, the same NPZ meta and no request on a hit |
 | 7 | NPZ contract: NPZ path == BVH path (both conventions), exact keys/shapes/dtypes, metres; transposed, cm, reordered, NaN, missing key, truncated → refused; a **real Kimodo clip** (`tests/fixtures/kimodo_real_turn_around_2s.npz`) passes the self-check and direction truth |
@@ -1087,6 +1090,6 @@ Live lane:
   gives joint positions, not rotations, so finger roll can't be observed.
   (Wrist roll can, from the palm plane - §8.)
 - **Cleanup** (done 2026-10-09): unused files and the old Kimodo pipelines are in
-  `_old\` (`_old\README.md`); `mediapipe_pose_osc_protocol.py` stays, see §2.
+  `_old\` (`_old\README.md`); `mediapipe_pose_osc_protocol.py` followed on 2026-10-16.
 - Benchmark Full Body IK vs. Body Mover + Limb IK Solvers for the MetaHuman
   retarget (§6).

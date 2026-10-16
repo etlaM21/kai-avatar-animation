@@ -17,7 +17,8 @@ LoopPlayer and the real GenerationWorker against stand-ins that record every pac
 3. In flight: a generation still running when the lane changes finishes into the cache
    but is never played; a request still waiting behind it is cancelled.
 4. The handoff packets themselves (real UDP): the webcam's last pose with present=0,
-   421 floats; a Live Link Face packet with neutral blendshapes and the held head.
+   421 floats; a Live Link Face packet with neutral blendshapes and the held head;
+   both on the live lane's subjects (Kai_LiveTracking, Kai_LiveTracking_Face).
 5. Queue editing (LoopPlayer.clear_pending via LaneController.rearrange) and a player
    restart that carries the current and queued clips across, in order.
 6. Generation-time text, stay in place.
@@ -48,6 +49,7 @@ from gui import (  # noqa: E402
 )
 from live_link_face_protocol import CHANNEL_ORDER  # noqa: E402
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # noqa: E402
+from live_link_subjects import LIVE_TRACKING  # noqa: E402
 from pose_solver import BoneTransform  # noqa: E402
 from procedural_animation.procedural_conductor import Lane  # noqa: E402
 from procedural_animation.retarget import STREAMED_BONES, Retargeter  # noqa: E402
@@ -271,13 +273,14 @@ def check_handoff_packets(rep: Report) -> None:
     bones = [BoneTransform(name=n, rotation={"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
                            position={"x": float(k), "y": 0.0, "z": 0.0}) for k, n in enumerate(STREAMED_BONES)]
     head = {"headYaw": 0.2, "headPitch": -0.1, "headRoll": 0.05}
-    own_encoder = LiveLinkPoseOSCEncoder(port=params["pose_port"])
+    own_encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, port=params["pose_port"])
     stub = SimpleNamespace(pose_smoother=SimpleNamespace(_state={b.name: b for b in bones}),
                            head_smoother=SimpleNamespace(_state=dict(head)),
                            pose_encoder=own_encoder)
     send_tracking_handoff(stub, params)
     try:
-        args = OscMessage(pose_rx.recv(65536)).params
+        pose_msg = OscMessage(pose_rx.recv(65536))
+        args = pose_msg.params
         face = face_rx.recv(65536)
     except socket.timeout:
         rep.check(False, "handoff packets received")
@@ -287,6 +290,11 @@ def check_handoff_packets(rep: Report) -> None:
         face_rx.close()
     rep.check(len(args) == 421 and args[0] == 0.0 and args[1] == 0.0 and abs(args[1 + 7 * 59] - 59.0) < 1e-6,
               f"pose: {len(args)} floats, present={args[0]}, the last sent pose in send order")
+    # Literal names, not the constants: the handoff must land on the live lane's
+    # subjects, whatever live_link_subjects.py says.
+    rep.check(pose_msg.address == "/kai/pose/Kai_LiveTracking", f"pose: OSC address {pose_msg.address!r}")
+    rep.check(b"Kai_LiveTracking_Face" in face and b"Kai_ProceduralGen" not in face,
+              "face: subject Kai_LiveTracking_Face")
     values = struct.unpack("!61f", face[-61 * 4:])
     by_name = dict(zip(CHANNEL_ORDER, values))
     head_ok = all(abs(by_name[k] - v) < 1e-6 for k, v in head.items())

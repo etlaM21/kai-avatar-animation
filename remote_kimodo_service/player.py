@@ -25,6 +25,7 @@ from procedural_animation.retarget import STREAMED_BONES, RetargetedMotion
 
 from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # read-only
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
+from live_link_subjects import PROCEDURAL_GEN
 
 POSE_OSC_PORT = 9001         # conductor.py's defaults
 LIVE_LINK_FACE_PORT = 11111
@@ -32,13 +33,14 @@ LIVE_LINK_FACE_PORT = 11111
 
 class Sender:
     """What conductor.py sends: the pose over OSC, the head over Live Link Face
-    (neutral blendshapes). dry_run sends nothing but counts."""
+    (neutral blendshapes), but to the generated-motion lane's own Live Link subjects
+    (live_link_subjects.PROCEDURAL_GEN). dry_run sends nothing but counts."""
 
     def __init__(self, pose_ip: str = "127.0.0.1", pose_port: int = POSE_OSC_PORT,
                  face_ip: str = "127.0.0.1", face_port: int = LIVE_LINK_FACE_PORT,
                  face: bool = True, dry_run: bool = False, rate: float = 60.0) -> None:
-        self.pose = None if dry_run else LiveLinkPoseOSCEncoder(ip=pose_ip, port=pose_port)
-        self.face_encoder = LiveLinkFaceEncoder(fps=int(round(rate)))
+        self.pose = None if dry_run else LiveLinkPoseOSCEncoder(PROCEDURAL_GEN.pose, ip=pose_ip, port=pose_port)
+        self.face_encoder = LiveLinkFaceEncoder(name=PROCEDURAL_GEN.face, fps=int(round(rate)))
         self.face_socket = None if (dry_run or not face) else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.face_target = (face_ip, face_port)
         self.sent = 0

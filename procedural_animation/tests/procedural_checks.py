@@ -21,8 +21,9 @@ procedural-animation.md sec. 5, tests 1-3:
 4. Head channel. The Live Link Face curves the conductor sends, decoded the way
    the MetaHuman applies them (float32, 50 deg per unit, pitch * roll * yaw), give
    back the head that the sent body pose puts on Manny - every frame of every clip.
-5. Wire format. What LiveLinkPoseOSCEncoder actually emits for a sampled pose:
-   address /mediapipe/pose, 421 floats, bones in conductor.py's order.
+5. Wire format. What the player's LiveLinkPoseOSCEncoder actually emits for a sampled pose:
+   address /kai/pose/Kai_ProceduralGen (face subject Kai_ProceduralGen_Face), 421
+   floats, bones in conductor.py's order.
 5b. Player (remote_kimodo_service.player), real time, packets captured: a lone clip
    loops, a queued clip takes over at the end of the current pass, every packet is
    421 floats, present=1 while playing and 0 on stop, ~60 Hz.
@@ -70,7 +71,6 @@ from procedural_animation.source_skeletons import (  # noqa: E402
 )
 from pose_solver import BONE_NAMES, FINGER_BONE_NAMES, FINGER_CHAIN, FULL_CHAIN, ue_rotator_to_dict  # noqa: E402
 from live_link_face_protocol import HEAD_DEG_PER_UNIT, head_rotation_to_curves  # noqa: E402
-from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # noqa: E402
 from procedural_animation.procedural_conductor import Lane, parse_prompt  # noqa: E402
 from remote_kimodo_service import kimodo_contract as contract  # noqa: E402
 from remote_kimodo_service.clip_cache import ClipCache  # noqa: E402
@@ -451,7 +451,8 @@ def check_wire(rt: Retargeter, rep: Report) -> None:
     print("\n5. Wire format")
     motion = rt.retarget_clip(synthetic_clip(2))
     bones, _head = motion.sample(0.5 / motion.fps)   # what the conductor sends: a sampled pose
-    encoder = LiveLinkPoseOSCEncoder()
+    sender = Sender(face=False)             # the encoder the player really sends with
+    encoder = sender.pose
     capture = _CaptureClient()
     encoder.client = capture
     encoder.send(bones, present=True)
@@ -460,7 +461,11 @@ def check_wire(rt: Retargeter, rep: Report) -> None:
     # FINGER_BONE_NAMES filtered by side (pose_solver._solve_one_hand).
     expected = (list(BONE_NAMES) + [n for n in FINGER_BONE_NAMES if n.endswith("_l")]
                 + [n for n in FINGER_BONE_NAMES if n.endswith("_r")])
-    rep.check(capture.address == "/mediapipe/pose", f"OSC address {capture.address!r}")
+    # Literal names, not live_link_subjects' constants: generated motion must land on its
+    # own subjects, never on the webcam lane's (Kai_LiveTracking).
+    rep.check(capture.address == "/kai/pose/Kai_ProceduralGen", f"OSC address {capture.address!r}")
+    rep.check(sender.face_encoder.name == "Kai_ProceduralGen_Face",
+              f"face subject {sender.face_encoder.name!r}")
     rep.check(len(capture.args) == 1 + 7 * 60, f"{len(capture.args)} floats per packet (expected 421)")
     rep.check(order == expected, "60 bones in conductor.py's order (22 body, 19 left hand, 19 right hand)")
 

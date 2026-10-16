@@ -64,9 +64,11 @@ cd mirroring
 
 1. On the placed actor: **Use Live Link off, Use ARKit off, Live Link Subject = None.**
 2. Leave the Blueprint's components on their own AnimBPs:
-   `MannySource` → `SKM_Manny_Simple_LiveLink` (reads `MediaPipePose`),
+   `MannySource` → `SKM_Manny_Simple_LiveLink` (reads `Kai_LiveTracking`),
    `Body` → `MH_LiveLink_Retarget-Manny` (our AnimBP: retargets Manny onto the MetaHuman
-   and applies the face, subject `PythonConductor_Face`), `Face` → `ABP_Face`.
+   and applies the face, subject `Kai_LiveTracking_Face`), `Face` → `ABP_Face`.
+   Generated motion arrives as `Kai_ProceduralGen` / `Kai_ProceduralGen_Face`; point
+   those nodes there (or at a subject variable) to watch it.
 3. Press **Play**. Body and face are tracked, with the MetaHuman's own proportions.
 
 **Why Play?** In the editor viewport (without Play), Unreal only animates a skeletal mesh

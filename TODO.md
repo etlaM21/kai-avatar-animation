@@ -354,3 +354,46 @@ cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation\mirroring
   these doc updates (`README.md`, `CLAUDE.md`, `TODO.md`, `mirroring\README.md`).
 - [ ] Optional: delete the extra actor copies in the level once the original works, so
   only one MetaHuman listens.
+
+## 10. Live Link subjects per lane (built 2026-10-16, branch `feat/simul-send`)
+
+The pose now goes to `/kai/pose/Kai_LiveTracking` / `/kai/pose/Kai_ProceduralGen`, the
+face to `Kai_LiveTracking_Face` / `Kai_ProceduralGen_Face`. The old names are gone, so
+**the character does not move until these steps are done.** The plugin has not been
+compiled yet (no build was run from here).
+
+- [ ] **Rebuild the plugin:** close the editor, open `KaiTracking.uproject`, accept the
+  rebuild (or build `KaiTrackingEditor` in your IDE). The existing *MediaPipe Pose Live
+  Link* source on port 9001 keeps working; it now listens on `127.0.0.1` only.
+- [ ] **Re-point the Blueprints:**
+  - `SKM_Manny_Simple_LiveLink`'s AnimBP, *Live Link Pose* → `Kai_LiveTracking`
+  - `MH_LiveLink_Retarget-Manny`, the face *Live Link Pose* → `Kai_LiveTracking_Face`
+- [ ] **Live lane** (from `mirroring\`):
+
+```powershell
+..\venv\Scripts\python.exe conductor.py --debug --camera 1
+```
+
+  Expected: `Kai_LiveTracking` and `Kai_LiveTracking_Face` show up in the Live Link
+  panel; in Play the MetaHuman follows.
+- [ ] **Both at once:** keep the conductor running; in a second PowerShell, from the
+  module root:
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --prompt "a person waves" --loop
+```
+
+  Expected: `Kai_ProceduralGen` and `Kai_ProceduralGen_Face` appear next to the live
+  subjects, and the MetaHuman keeps following the webcam (it reads only the live
+  subjects). Point the nodes (or a second Manny) at `Kai_ProceduralGen` to see the
+  generated motion.
+- [ ] **Recreate the venv.** `venv\pyvenv.cfg` points at
+  `C:\Users\etlaM\AppData\Local\Python\pythoncore-3.12-64`, which does not exist on this
+  machine, so `venv\Scripts\python.exe` fails with "No Python at ...". (The tests ran
+  through `C:\Program Files\Python312` with the venv's packages on the path.)
+
+```powershell
+Remove-Item -Recurse -Force venv
+py -3.12 -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+```

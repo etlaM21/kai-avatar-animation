@@ -6,11 +6,10 @@ Engine endpoints.
     Face -> Epic's stock "Live Link Face" UDP listener (port 11111),
             via live_link_face_protocol.LiveLinkFaceEncoder. This side
             is fully working end to end.
-    Pose -> a custom OSC endpoint (default port 9001), via
-            mediapipe_pose_osc_protocol.PoseOSCEncoder. IMPORTANT: as of
-            this version, nothing in Unreal understands this data yet -
-            there is no stock listener the way there is for face. See
-            the "NEXT STEPS" comment at the bottom of this file.
+    Pose -> our MediaPipeLiveLink plugin's OSC listener (default port 9001),
+            via live_link_pose_osc_protocol.LiveLinkPoseOSCEncoder.
+    Both go to this lane's own Live Link subjects (live_link_subjects.
+    LIVE_TRACKING), so the generated-motion lane can stream at the same time.
  
 Why one shared camera feeding both detectors, instead of two separate
 scripts each with their own: most webcams only allow one reader at a
@@ -55,7 +54,6 @@ from pathlib import Path
 
 import cv2
 import mediapipe as mp
-from pythonosc.udp_client import SimpleUDPClient
 import numpy as np
  
 from live_link_face_protocol import CHANNEL_ORDER as FACE_CHANNEL_ORDER
@@ -63,14 +61,10 @@ from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves
 # Disabled, kept on purpose: see CLAUDE.md, "head_pose_capture.py - disabled".
 # from head_pose_capture import HeadPoseCapture
 from mediapipe_holistic_capture import FaceFrame, HandsFrame, MediaPipeHolisticCapture
-from mediapipe_pose_capture import PoseFrame, PoseLandmark
-from mediapipe_pose_osc_protocol import (
-    POSE_CHANNEL_ORDER,
-    PoseOSCEncoder,
-    pose_landmark_channel_prefix,
-)
+from mediapipe_pose_capture import PoseFrame
 from pose_solver import BoneTransform, CalibrationState, PoseSolver
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder
+from live_link_subjects import LIVE_TRACKING
 from landmark_recorder import LandmarkRecorder
 
 # Tasks-API drawing helpers. The legacy mp.solutions namespace (and
@@ -280,7 +274,7 @@ class Conductor:
  
         # --- face channel: transform state + network target ---
         self.face_smoother = Smoother(alpha=face_smoothing_alpha)
-        self.face_encoder = LiveLinkFaceEncoder()
+        self.face_encoder = LiveLinkFaceEncoder(name=LIVE_TRACKING.face)
         self.face_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.face_target = (face_ip, face_port)
         # Neutral default until the first valid face detection arrives.
@@ -292,14 +286,6 @@ class Conductor:
         self.head_smoother = Smoother(alpha=pose_smoothing_alpha)
         self._last_valid_head_values: dict[str, float] = {name: 0.0 for name in _HEAD_CHANNELS}
  
-        # --- pose channel: transform state + network target ---
-        # self.pose_smoother = Smoother(alpha=pose_smoothing_alpha)
-        # self.pose_encoder = PoseOSCEncoder()
-        # self.pose_osc_client = SimpleUDPClient(pose_ip, pose_port)
-        # self._last_valid_pose_values: dict[str, float] = {
-        #    name: 0.0 for name in POSE_CHANNEL_ORDER
-        #}
-        
         self.pose_smoother = PoseSmoother(alpha=pose_smoothing_alpha)
 
         # --- pose channel: transform state + network target ---
@@ -307,7 +293,7 @@ class Conductor:
         # "root translation"). On unless --no-root-translation.
         self.pose_solver = PoseSolver(torso_lean_offset_deg=torso_lean_offset_deg,
                                       root_translation=root_translation)
-        self.pose_encoder = LiveLinkPoseOSCEncoder(ip=pose_ip, port=pose_port)
+        self.pose_encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, ip=pose_ip, port=pose_port)
         self._last_valid_bone_transforms: list[BoneTransform] = []
         # Kept so the 'c' key can calibrate the torso lean from the live frame.
         self._last_valid_world_landmarks: list = []
@@ -339,21 +325,6 @@ class Conductor:
         values = dict(frame.blendshapes)
         for name in _UNRESOLVED_EYE_CHANNELS:
             values[name] = 0.0
-        return values
- 
-    def _pose_frame_to_channel_values(self, frame: PoseFrame) -> dict[str, float]:
-        """Turns a PoseFrame's world landmarks into the same kind of flat
-        channel dict, keyed with POSE_CHANNEL_ORDER's names - so the same
-        generic Smoother class above can be reused unmodified for pose,
-        exactly as it is for face."""
-        values: dict[str, float] = {}
-        for landmark_enum, point in zip(PoseLandmark, frame.world_landmarks):
-            prefix = pose_landmark_channel_prefix(landmark_enum)
-            values[f"{prefix}_x"] = point.x
-            values[f"{prefix}_y"] = point.y
-            values[f"{prefix}_z"] = point.z
-            values[f"{prefix}_visibility"] = point.visibility
-            values[f"{prefix}_presence"] = point.presence
         return values
  
     # ---- per-channel send ------------------------------------------------
@@ -439,18 +410,6 @@ class Conductor:
         smoothed_bones = self.pose_smoother.apply(raw_bones + left_bones + right_bones)
         self.pose_encoder.send(smoothed_bones, present=present)
         return present
-        '''
-        present = frame.valid  # the flag Live Link Face's protocol has no room for -> validates that a pose is currently present
-        if frame.valid:
-            raw_values = self._pose_frame_to_channel_values(frame)
-            self._last_valid_pose_values.update(raw_values)
-        else:
-            raw_values = self._last_valid_pose_values
- 
-        smoothed = self.pose_smoother.apply(raw_values)
-        args = self.pose_encoder.build_args(smoothed, present=present, timestamp_ms=timestamp_ms)
-        self.pose_osc_client.send_message(self.pose_encoder.address, args)
-        '''
  
     # ---- debug overlay -----------------------------------------------------
  

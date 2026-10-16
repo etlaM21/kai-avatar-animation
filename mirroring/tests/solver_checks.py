@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT))
 
 from landmark_recorder import Landmark, load_recording, to_landmarks  # noqa: E402
 from live_link_face_protocol import LiveLinkFaceEncoder, head_rotation_to_curves  # noqa: E402
+from live_link_subjects import LIVE_TRACKING  # noqa: E402
 from mediapipe_pose_capture import PoseLandmark as P  # noqa: E402
 from pose_solver import (  # noqa: E402
     BIND_POSES, BONE_NAMES, FINGER_AIM, FINGER_CHAIN, FULL_CHAIN, PTS_TO_COMPONENT, ROOT_MAX_STEP_CM,
@@ -532,7 +533,7 @@ def metahuman_head_from_packet(packet: bytes) -> R:
 
 def _face_packet(solver: PoseSolver) -> bytes:
     """The face channel exactly as conductor sends it: solver -> curves -> wire."""
-    return LiveLinkFaceEncoder().encode(head_rotation_to_curves(solver.head_rotation))
+    return LiveLinkFaceEncoder(name=LIVE_TRACKING.face).encode(head_rotation_to_curves(solver.head_rotation))
 
 
 def _turn_whole_body(landmarks: list[Landmark], turn: R) -> list[Landmark]:

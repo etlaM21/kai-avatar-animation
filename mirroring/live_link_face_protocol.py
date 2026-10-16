@@ -98,7 +98,9 @@ def head_rotation_to_curves(rotation: Rotation) -> dict[str, float]:
 class LiveLinkFaceEncoder:
     """Encodes a channel-name -> value dict into an Epic Live Link Face packet."""
 
-    def __init__(self, name: str = "PythonConductor_Face", fps: int = 60) -> None:
+    # name has no default on purpose: it is the lane's Live Link subject
+    # (live_link_subjects.py, LaneSubjects.face).
+    def __init__(self, name: str, fps: int = 60) -> None:
         self.name = name
         self.fps = fps
         self._uuid = "$" + str(uuid_module.uuid1())

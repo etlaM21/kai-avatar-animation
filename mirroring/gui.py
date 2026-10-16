@@ -70,6 +70,7 @@ from conductor import Conductor, LIVE_LINK_FACE_PORT, POSE_OSC_PORT
 # from head_pose_capture import HeadPoseCapture
 from live_link_face_protocol import LiveLinkFaceEncoder  # read-only
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder  # read-only
+from live_link_subjects import LIVE_TRACKING
 from mediapipe_holistic_capture import MediaPipeHolisticCapture
 from pose_solver import ROOT_DEFAULT_FOV_DEG  # read-only: the root translation's default FOV
 
@@ -329,14 +330,14 @@ def send_tracking_handoff(conductor: Conductor, params: dict) -> None:
     socket, which Conductor.run() leaves open."""
     bones = list(conductor.pose_smoother._state.values())
     if len(bones) == len(STREAMED_BONES):          # empty if no frame was ever processed
-        encoder = LiveLinkPoseOSCEncoder(ip=params["pose_ip"], port=params["pose_port"])
+        encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, ip=params["pose_ip"], port=params["pose_port"])
         try:
             encoder.send(bones, present=False)
         finally:
             _close_osc_client(encoder.client)
     head = dict(conductor.head_smoother._state)    # headYaw/Pitch/Roll as last sent
     if head:
-        packet = LiveLinkFaceEncoder().encode(head)  # every other channel -> 0.0 = neutral
+        packet = LiveLinkFaceEncoder(name=LIVE_TRACKING.face).encode(head)  # every other channel -> 0.0 = neutral
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.sendto(packet, (params["face_ip"], params["face_port"]))
     _close_osc_client(conductor.pose_encoder.client)

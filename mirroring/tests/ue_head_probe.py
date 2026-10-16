@@ -55,6 +55,7 @@ from solver_checks import SYNTH_FRAME, comp_to_landmark, fk_body, landmarks_to_c
 from conductor import LIVE_LINK_FACE_PORT, POSE_OSC_PORT
 from live_link_face_protocol import LiveLinkFaceEncoder
 from live_link_pose_osc_protocol import LiveLinkPoseOSCEncoder
+from live_link_subjects import LIVE_TRACKING
 from mediapipe_pose_capture import PoseLandmark as P
 from pose_solver import BoneTransform, PoseSolver
 
@@ -137,10 +138,10 @@ class Streamer(threading.Thread):
 
     def __init__(self, ip: str, rate: float) -> None:
         super().__init__(daemon=True)
-        self.pose_encoder = LiveLinkPoseOSCEncoder(ip=ip, port=POSE_OSC_PORT)
-        # Same subject name as conductor.py's encoder, so the MetaHuman's existing Live
-        # Link Face binding picks this up with nothing changed in the editor.
-        self.face_encoder = LiveLinkFaceEncoder()
+        self.pose_encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, ip=ip, port=POSE_OSC_PORT)
+        # The live lane's subjects, the same as conductor.py's, so the MetaHuman's
+        # existing Live Link bindings pick this up with nothing changed in the editor.
+        self.face_encoder = LiveLinkFaceEncoder(name=LIVE_TRACKING.face)
         self.face_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.face_target = (ip, LIVE_LINK_FACE_PORT)
         self.period = 1.0 / rate

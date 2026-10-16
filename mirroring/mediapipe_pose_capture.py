@@ -1,6 +1,6 @@
 """
 Pose data model - shared by mediapipe_holistic_capture.py, pose_solver.py and
-mediapipe_pose_osc_protocol.py.
+conductor.py.
 
 Detection itself now happens inside HolisticLandmarker (see
 mediapipe_holistic_capture.py) rather than a standalone PoseLandmarker, but
@@ -19,9 +19,8 @@ from enum import IntEnum
 class PoseLandmark(IntEnum):
     """Mirrors MediaPipe's fixed 33-point BlazePose topology, in the
     exact order MediaPipe itself returns landmarks (index 0 = NOSE,
-    ... index 32 = RIGHT_FOOT_INDEX). Also used by
-    mediapipe_pose_osc_protocol.py and conductor.py to build
-    human-readable channel names instead of bare indices."""
+    ... index 32 = RIGHT_FOOT_INDEX). pose_solver.py indexes the
+    landmarks by these names instead of bare indices."""
 
     NOSE = 0
     LEFT_EYE_INNER = 1
