@@ -301,6 +301,15 @@ class Conductor:
         self.pose_solver = PoseSolver(torso_lean_offset_deg=torso_lean_offset_deg,
                                       root_translation=root_translation)
         self.pose_encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, ip=pose_ip, port=pose_port)
+        # False = the GUI's "Stop sending" (approved 2026-10-16): camera, solve, smoothing
+        # and overlay keep running, nothing is sent. The frame it turns off on, the last
+        # pose sent goes out once more with present=0, from this thread so no present=1
+        # can overtake it; the face channel just stops, so Unreal holds the last
+        # expression. A plain attribute, read every frame. Always True from the CLI.
+        self.sending = True
+        self.last_sent_bones: list[BoneTransform] = []   # the GUI re-sends it when the camera stops
+        # True once that present=0 has gone out (read by the GUI on camera stop).
+        self.holding = False
         self._last_valid_bone_transforms: list[BoneTransform] = []
         # Kept so the 'c' key can calibrate the torso lean from the live frame.
         self._last_valid_world_landmarks: list = []
@@ -359,8 +368,9 @@ class Conductor:
         # slider reaches it without knowing it exists.
         self.head_smoother.alpha = self.pose_smoother.alpha
         smoothed.update(self.head_smoother.apply(self._last_valid_head_values))
-        packet = self.face_encoder.encode(smoothed)
-        self.face_socket.sendto(packet, self.face_target)
+        if self.sending:
+            packet = self.face_encoder.encode(smoothed)
+            self.face_socket.sendto(packet, self.face_target)
  
     def _handle_pose(self, frame: PoseFrame, timestamp_ms: int, hands_frame: HandsFrame,
                      face_frame: FaceFrame | None = None) -> bool:
@@ -415,7 +425,13 @@ class Conductor:
         # PoseSmoother keys purely by BoneTransform.name, so this needed no
         # changes to support more bones.
         smoothed_bones = self.pose_smoother.apply(raw_bones + left_bones + right_bones)
-        self.pose_encoder.send(smoothed_bones, present=present)
+        if self.sending:
+            self.pose_encoder.send(smoothed_bones, present=present)
+            self.last_sent_bones = smoothed_bones
+            self.holding = False
+        elif self.last_sent_bones and not self.holding:
+            self.pose_encoder.send(self.last_sent_bones, present=False)
+            self.holding = True
         return present
  
     # ---- debug overlay -----------------------------------------------------

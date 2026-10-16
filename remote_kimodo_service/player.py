@@ -10,6 +10,11 @@ What is NOT optional (CLAUDE.md, procedural invariants 6 and 9): this thread nev
 waits on the network, the disk or the retarget - clips arrive already retargeted
 through a queue - and every pose packet is the full 421 floats with present=1 while
 playing.
+
+`sending` (the GUI's "Stop sending", 2026-10-16) mutes the player without stopping it:
+time and the queue run on, nothing is sent. The tick it turns off on, the last pose
+sent goes out once more with present=0, so Unreal holds that frame; on again, the
+clip continues from wherever playback is by then.
 """
 
 from __future__ import annotations
@@ -84,7 +89,9 @@ class LoopPlayer:
         self.current: Clip | None = None
         self.passes = 0                      # completed passes of the current clip
         self.max_late_s = 0.0                # worst tick lateness, for the timing check
-        self._last_bones = None
+        self.sending = True                  # False = muted; read every tick (see module docstring)
+        self._last_bones = None              # the last pose SENT (not merely sampled)
+        self._holding = False                # the last packet sent was present=0
         self._thread = threading.Thread(target=self._run, name="LoopPlayer", daemon=True)
 
     # -- control, from any thread -------------------------------------------
@@ -122,8 +129,17 @@ class LoopPlayer:
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
         self._thread.join(timeout)
-        self.sender.send_lost(self._last_bones)
+        self.hold_last()
         self.sender.close()
+
+    def hold_last(self) -> None:
+        """conductor.py's 'tracking lost' signal: the last pose sent, once more with
+        present=0, so Unreal holds it - unless that already happened (muted, or the
+        end of the last clip with loop off). Call it from the 60 Hz thread, or while
+        that thread is stopped or idle."""
+        if self._last_bones is not None and not self._holding:
+            self.sender.send_lost(self._last_bones)
+            self._holding = True
 
     # -- the 60 Hz thread ------------------------------------------------------
     def _take_next(self, now: float) -> bool:
@@ -160,8 +176,15 @@ class LoopPlayer:
                 if self.current is not None:
                     bones, head = self.current.motion.sample(t)
                     assert len(bones) == len(STREAMED_BONES) == 60
-                    self._last_bones = bones
-                    self.sender.send(bones, head)
+                    if self.sending:
+                        self._last_bones = bones
+                        self._holding = False
+                        self.sender.send(bones, head)
+                    else:
+                        # From this thread, so no present=1 of this tick can overtake it.
+                        self.hold_last()
+            elif not self.sending:
+                self.hold_last()
 
             next_tick += self.period
             delay = next_tick - time.perf_counter()

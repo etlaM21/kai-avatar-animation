@@ -25,7 +25,7 @@ prompt ─► Kimodo (Spark) ─► retarget┘                         └─�
 |---|---|
 | Live lane (webcam) | works: body, fingers, face, head, **root translation** (new) |
 | Generated lane (Kimodo) | works: prompts, cache, queue, loop; plain playback (hard cuts) |
-| GUI | `gui.py` (module root), one tab per lane; the tab decides who sends |
+| GUI | `gui.py` (module root), one tab per lane; both lanes send at once, each can be muted |
 | MetaHuman in Unreal | works **in Play mode (PIE)** with the setup below - not yet in the plain editor viewport |
 
 ## Run it

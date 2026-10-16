@@ -93,7 +93,8 @@ rm -rf ~/project_kaspar/modules/kai-avatar-animation/pipeline-network-osc
 tunnel and Unreal, no calibration before playback. The Spark dot green, fresh and cached
 clips, queue, history, library, loop and stay in place all worked and drove the
 MetaHuman. 33 steps timed (README §9.12). What it showed about the head: step 7.
-Still open below: everything that involves the **Tracking tab** and the lane switch.
+Still open below: everything that involves the **Tracking tab** - since 2026-10-16 with
+both lanes running at once (no lane switch any more; the status report mutes each lane).
 
 - [x] Unreal open with the MetaHuman level; service running on the Spark (step 2).
 - [ ] Tunnel, in its own PowerShell window, left open (prints nothing after the
@@ -111,17 +112,18 @@ cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation
 ```
 
 - [ ] Check, by eye in Unreal:
-  - Tracking tab → Start → move. Then switch to **Prompt**: the camera stops, and the
-    bottom strip says who is sending.
-  - **What do Manny and the MetaHuman do on the handoff** (last webcam pose with
-    present=0, before the first clip arrives)? Hold the pose, go to rest, something
-    else? Write it into CLAUDE.md (gui.py section); it decides whether the handoff
-    should send the bind pose instead.
+  - Tracking tab → Start → move. Then switch to **Prompt**: the camera keeps running,
+    and the status report shows both rows.
+  - **Stop sending** on the Live tracking row: what do Manny and the MetaHuman do on the
+    held frame (last webcam pose with present=0)? Hold the pose, go to rest, something
+    else? Write it into CLAUDE.md (gui.py section). **Resume sending**: tracking again.
+    Same for the Procedural row while a clip plays (it keeps playing silently).
   - Prompt → a clip plays; the Spark dot is green; a generation time is shown.
     **Done 2026-10-13.**
-  - Switch back to **Tracking** while a clip plays AND a prompt is still generating:
-    the webcam resumes, the clip stops, and the prompt shows up in History as
-    "not played - cached".
+  - Camera and a clip at the same time: switch the AnimBP's subject variable between
+    `Kai_LiveTracking` and `Kai_ProceduralGen`.
+  - **Stop playback** while a clip plays AND a prompt is still generating: the clip
+    stops, and the prompt shows up in History as "not played - finishes into cache".
   - **Stay in place** on a walking prompt (done 2026-10-13); **loop off** after the
     last clip.
 - [x] Generation time at **33 steps**: 2.0–2.1 s on the GPU + 0.8–1.6 s link

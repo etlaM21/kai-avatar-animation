@@ -1,25 +1,28 @@
 """
-Offline checks for gui.py's lane switch - no camera, no Unreal, no Spark, no window.
+Offline checks for gui.py's two lanes - no camera, no Unreal, no Spark, no window.
 
     .\\venv\\Scripts\\python.exe tests\\gui_checks.py      (from the module root)
 
-Both lanes send to the same ports (OSC 9001, Live Link Face 11111), so the GUI must
-never let them overlap. That rule lives in gui.LaneController; nothing else would
-notice if a later change broke it - Unreal would just flicker between the webcam pose
-and the generated one. These checks drive the real LaneController, the real
-LoopPlayer and the real GenerationWorker against stand-ins that record every packet:
+Both lanes run and send at the same time (2026-10-16): same ports (OSC 9001, Live Link
+Face 11111), each to its own Live Link subjects, and each can be muted from the GUI's
+status report without being stopped. Nothing else would notice if a later change broke
+that - Unreal would just show a frozen or flickering character. These checks drive the
+real Conductor send path (with a fake camera), the real ProceduralLane, LoopPlayer and
+GenerationWorker, against stand-ins and real UDP sockets that record every packet:
 
-1. Handoff, no overlap: Tracking -> Prompt -> Tracking. Once the new lane has sent its
-   first packet, the old one sends nothing more; each stopped lane's last packet is
-   present=0.
-2. Refusal: a webcam lane that will not stop (a hung camera thread) blocks the switch -
-   the procedural player is never created and the lane stays Tracking.
-3. In flight: a generation still running when the lane changes finishes into the cache
-   but is never played; a request still waiting behind it is cancelled.
-4. The handoff packets themselves (real UDP): the webcam's last pose with present=0,
-   421 floats; a Live Link Face packet with neutral blendshapes and the held head;
-   both on the live lane's subjects (Kai_LiveTracking, Kai_LiveTracking_Face).
-5. Queue editing (LoopPlayer.clear_pending via LaneController.rearrange) and a player
+1. Side by side: the webcam lane and the player send at the same time; starting or
+   stopping one does not stop the other; the player's last packet is present=0.
+2. Webcam lane, mute (real Conductor, real UDP): Kai_LiveTracking / _Face while
+   sending; Stop sending -> exactly one present=0 packet with the last pose sent, then
+   silence, the face included (Unreal holds the last expression); Resume -> present=1
+   again. Camera stop (send_tracking_hold): one present=0 unless already holding, and
+   the pose socket is closed.
+3. Procedural lane, mute: one present=0 with the last pose sent, then silence while
+   the clip plays on; Resume -> present=1; a restarted player inherits the mute; Stop
+   playback while muted sends nothing more.
+4. A generation in flight across Stop playback finishes into the cache but is never
+   played; a request still waiting behind it is cancelled; later it is a cache hit.
+5. Queue editing (LoopPlayer.clear_pending via ProceduralLane.rearrange) and a player
    restart that carries the current and queued clips across, in order.
 6. Generation-time text, stay in place.
 
@@ -29,13 +32,11 @@ from __future__ import annotations
 
 import queue
 import socket
-import struct
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -44,13 +45,14 @@ sys.path.insert(0, str(MODULE_ROOT))
 
 import gui  # noqa: E402  (puts mirroring/ on sys.path too)
 from gui import (  # noqa: E402
-    CANCELLED, FAILED, GENERATING, PROMPT, READY, TRACKING, WAITING, GenerationWorker, Item, LaneController,
-    generation_time_text, held_in_place, send_tracking_handoff,
+    CANCELLED, FAILED, GENERATING, READY, WAITING, GenerationWorker, Item, ProceduralLane,
+    generation_time_text, held_in_place, send_tracking_hold,
 )
-from live_link.face import CHANNEL_ORDER  # noqa: E402
-from live_link.pose_osc import LiveLinkPoseOSCEncoder  # noqa: E402
-from live_link.subjects import LIVE_TRACKING  # noqa: E402
-from pose_solver import BoneTransform  # noqa: E402
+sys.path.insert(0, str(MODULE_ROOT / "mirroring" / "tests"))
+import conductor as conductor_module  # noqa: E402
+from mediapipe_holistic_capture import FaceFrame, HandsFrame  # noqa: E402
+from mediapipe_pose_capture import PoseFrame  # noqa: E402
+from pose_solver import PoseSolver  # noqa: E402
 from procedural_animation.procedural_conductor import Lane  # noqa: E402
 from procedural_animation.retarget import STREAMED_BONES, Retargeter  # noqa: E402
 from procedural_animation.source_skeletons import load_soma77  # noqa: E402
@@ -59,6 +61,7 @@ from remote_kimodo_service.fake_kimodo_server import FakeKimodo  # noqa: E402
 from remote_kimodo_service.kimodo_client import KimodoClient  # noqa: E402
 from remote_kimodo_service.kimodo_contract import GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
+from solver_checks import synth_pose  # noqa: E402
 
 REAL_FIXTURE = MODULE_ROOT / "procedural_animation" / "tests" / "fixtures" / "kimodo_real_turn_around_2s.npz"
 
@@ -76,46 +79,29 @@ class Report:
 # ---- stand-ins ------------------------------------------------------------------
 
 class FakePipeline:
-    """PipelineController's surface as LaneController uses it. While 'running' it
-    appends a present=1 'tracking' packet to the shared log every 5 ms."""
+    """The webcam lane as a thread: while running it appends a present=1 'tracking'
+    packet to the shared log every 5 ms, and a present=0 one when it stops (what
+    PipelineController.stop -> send_tracking_hold does)."""
 
-    def __init__(self, log: list, refuse_stop: bool = False) -> None:
+    def __init__(self, log: list) -> None:
         self.log = log
-        self.refuse_stop = refuse_stop
-        self.conductor = None
-        self.params = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
-    @property
-    def thread_alive(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
-
-    @property
-    def is_running(self) -> bool:
-        return self.thread_alive
-
-    def start(self, params) -> None:
+    def start(self) -> None:
         self._stop.clear()
-        self.conductor = object()
-        self.params = params
 
         def run() -> None:
             while not self._stop.is_set():
-                self.log.append(("tracking", 1.0))
+                self.log.append(("tracking", 1.0, time.perf_counter()))
                 time.sleep(0.005)
         self._thread = threading.Thread(target=run, daemon=True)
         self._thread.start()
 
-    def stop(self, join_timeout: float = 0.3) -> bool:
-        if self._thread is None:
-            return True
-        if self.refuse_stop:
-            return False
+    def stop(self) -> None:
         self._stop.set()
-        self._thread.join(join_timeout)
-        self._thread, self.conductor = None, None
-        return True
+        self._thread.join(0.5)
+        self.log.append(("tracking", 0.0, time.perf_counter()))
 
 
 class _OscLog:
@@ -123,8 +109,8 @@ class _OscLog:
     def __init__(self, log: list) -> None:
         self.log = log
 
-    def send_message(self, _address: str, args: list) -> None:
-        self.log.append(("prompt", float(args[0])))
+    def send_message(self, address: str, args: list) -> None:
+        self.log.append(("prompt", float(args[0]), time.perf_counter(), address, list(args)))
 
 
 def make_player_factory(log: list, created: list):
@@ -137,72 +123,190 @@ def make_player_factory(log: list, created: list):
     return make
 
 
-def segments(log: list) -> list[tuple[str, list[float]]]:
-    """[(tag, [present, ...]), ...] - consecutive packets of the same lane."""
-    out: list[tuple[str, list[float]]] = []
-    for tag, present in list(log):
-        if out and out[-1][0] == tag:
-            out[-1][1].append(present)
-        else:
-            out.append((tag, [present]))
-    return out
+def presents(log: list, tag: str) -> list[float]:
+    return [entry[1] for entry in list(log) if entry[0] == tag]
 
 
-# ---- 1 + 2 -----------------------------------------------------------------------
+# ---- 1 ---------------------------------------------------------------------------
 
-def check_handoff(motion, rep: Report) -> None:
-    print("\n1. Handoff, no overlap")
+def check_side_by_side(motion, rep: Report) -> None:
+    print("\n1. Both lanes send at the same time")
     log: list = []
     created: list = []
     pipeline = FakePipeline(log)
-    lanes = LaneController(pipeline, make_player_factory(log, created),
-                           send_handoff=lambda _c: log.append(("tracking", 0.0)))
-    pipeline.start({})
-    time.sleep(0.1)
-    err = lanes.to_prompt()
-    rep.check(err is None and lanes.lane == PROMPT and lanes.tracking_was_running,
-              f"Tracking -> Prompt ({err or 'ok'}); the webcam was running, so it will resume")
-    rep.check(lanes.deliver(lanes.epoch, motion, "A"), "a clip of the current epoch reaches the player")
-    time.sleep(0.25)
-    err = lanes.to_tracking({})
-    rep.check(err is None and lanes.lane == TRACKING and pipeline.thread_alive and lanes.player is None,
-              f"Prompt -> Tracking ({err or 'ok'}); webcam lane restarted, player gone")
-    time.sleep(0.1)
+    lanes = ProceduralLane(make_player_factory(log, created))
+    pipeline.start()
+    err = lanes.start()
+    rep.check(err is None and lanes.player is not None, f"the player starts while the webcam lane runs ({err or 'ok'})")
+    rep.check(lanes.deliver(lanes.epoch, motion, "A"), "a clip of the current session reaches the player")
+    time.sleep(0.3)
+    t_mid = time.perf_counter()
+    window = [e for e in list(log) if t_mid - 0.2 <= e[2] <= t_mid]
+    both = {e[0] for e in window}
+    rep.check(both == {"tracking", "prompt"},
+              f"in the same 0.2 s both lanes sent ({sum(e[0] == 'tracking' for e in window)} webcam, "
+              f"{sum(e[0] == 'prompt' for e in window)} player packets)")
     pipeline.stop()
-
-    segs = segments(log)
-    tags = [t for t, _p in segs]
-    rep.check(tags == ["tracking", "prompt", "tracking"],
-              f"the senders never interleave: {' -> '.join(f'{t}x{len(p)}' for t, p in segs)}")
-    if len(segs) == 3:
-        rep.check(segs[0][1][-1] == 0.0 and all(p == 1.0 for p in segs[0][1][:-1]),
-                  "the webcam lane's last packet before the switch is the present=0 handoff")
-        rep.check(segs[1][1][-1] == 0.0 and all(p == 1.0 for p in segs[1][1][:-1]),
-                  f"the player sends present=1 while playing ({len(segs[1][1]) - 1} packets), then present=0 on stop")
+    n = len(presents(log, "prompt"))
+    time.sleep(0.15)
+    rep.check(len(presents(log, "prompt")) > n, "stopping the webcam lane leaves the player sending")
+    lanes.shutdown()
+    p = presents(log, "prompt")
+    rep.check(p[-1] == 0.0 and all(v == 1.0 for v in p[:-1]),
+              f"the player sent present=1 while playing ({len(p) - 1} packets), then present=0 on stop")
     rep.check(len(created) == 1 and not created[0]._thread.is_alive(), "the player thread has ended")
 
-    print("\n2. Refusal")
-    log2: list = []
-    created2: list = []
-    stuck = FakePipeline(log2, refuse_stop=True)
-    lanes2 = LaneController(stuck, make_player_factory(log2, created2), send_handoff=lambda _c: None)
-    stuck.start({})
-    err = lanes2.to_prompt()
-    rep.check(err is not None and lanes2.lane == TRACKING and not created2,
-              f"a webcam thread that will not stop blocks the switch: {err}")
-    stuck.refuse_stop = False
-    stuck.stop()
+
+# ---- 2 ---------------------------------------------------------------------------
+
+class _FakeCap:
+    """The camera Conductor opens: only its size is read outside run()."""
+    def get(self, prop) -> float:
+        return {3: 1920.0, 4: 1080.0}.get(int(prop), 0.0)   # CAP_PROP_FRAME_WIDTH / HEIGHT
+
+    def release(self) -> None:
+        pass
+
+
+def _udp_listener() -> socket.socket:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    s.settimeout(0.3)
+    return s
+
+
+def _drain(sock: socket.socket) -> list[bytes]:
+    out = []
+    while True:
+        try:
+            out.append(sock.recv(65536))
+        except socket.timeout:
+            return out
+
+
+def check_tracking_mute(rep: Report) -> None:
+    print("\n2. Webcam lane: Stop / Resume sending, camera stop (real Conductor, real UDP)")
+    from pythonosc.osc_message import OscMessage
+
+    pose_rx, face_rx = _udp_listener(), _udp_listener()
+    real_open = conductor_module.open_camera
+    conductor_module.open_camera = lambda *_a, **_k: _FakeCap()
+    try:
+        c = conductor_module.Conductor(None, pose_port=pose_rx.getsockname()[1],
+                                       face_port=face_rx.getsockname()[1], root_translation=False)
+    finally:
+        conductor_module.open_camera = real_open
+    world = synth_pose(PoseSolver())
+
+    def frame(k: int) -> None:
+        c._handle_pose(PoseFrame(valid=True, timestamp_ms=k, world_landmarks=world), k, HandsFrame(timestamp_ms=k))
+        c._handle_face(FaceFrame(valid=False, timestamp_ms=k), None)
+
+    def pose_packets() -> list[OscMessage]:
+        return [OscMessage(b) for b in _drain(pose_rx)]
+
+    for k in range(3):
+        frame(k)
+    poses, faces = pose_packets(), _drain(face_rx)
+    rep.check(len(poses) == 3 and all(m.address == "/kai/pose/Kai_LiveTracking" and m.params[0] == 1.0
+                                      and len(m.params) == 421 for m in poses)
+              and len(faces) == 3 and all(b"Kai_LiveTracking_Face" in f for f in faces),
+              f"sending: {len(poses)} pose packets on /kai/pose/Kai_LiveTracking (421 floats, present=1), "
+              f"{len(faces)} face packets as Kai_LiveTracking_Face")
+    last_sent = poses[-1].params[1:]
+
+    c.sending = False
+    for k in range(3, 8):
+        frame(k)
+    poses, faces = pose_packets(), _drain(face_rx)
+    rep.check(len(poses) == 1 and poses[0].params[0] == 0.0 and poses[0].params[1:] == last_sent,
+              f"Stop sending: {len(poses)} pose packet over 5 frames - present=0, the last pose sent")
+    rep.check(not faces, f"... and no face packet ({len(faces)}): Unreal keeps the last expression")
+
+    c.sending = True
+    frame(8)
+    poses, faces = pose_packets(), _drain(face_rx)
+    rep.check(len(poses) == 1 and poses[0].params[0] == 1.0 and len(faces) == 1,
+              "Resume sending: present=1 and the face channel again")
+
+    c.sending = False
+    frame(9)
+    pose_packets()
+    send_tracking_hold(c)
+    rep.check(not pose_packets(), "camera stop while muted: nothing more (already holding)")
+
+    # A second conductor: stopped while sending -> the held frame.
+    conductor_module.open_camera = lambda *_a, **_k: _FakeCap()
+    try:
+        c2 = conductor_module.Conductor(None, pose_port=pose_rx.getsockname()[1],
+                                        face_port=face_rx.getsockname()[1], root_translation=False)
+    finally:
+        conductor_module.open_camera = real_open
+    c = c2
+    frame(0)
+    sent = pose_packets()[-1].params[1:]
+    _drain(face_rx)
+    send_tracking_hold(c2)
+    poses, faces = pose_packets(), _drain(face_rx)
+    rep.check(len(poses) == 1 and poses[0].params[0] == 0.0 and poses[0].params[1:] == sent and not faces,
+              "camera stop while sending: one present=0 with the last pose, no face packet")
+    rep.check(c2.pose_encoder.client._sock.fileno() == -1, "the stopped conductor's pose socket is closed")
+    pose_rx.close()
+    face_rx.close()
 
 
 # ---- 3 ---------------------------------------------------------------------------
 
+def check_procedural_mute(motion, rep: Report) -> None:
+    print("\n3. Procedural lane: Stop / Resume sending")
+    log: list = []
+    created: list = []
+    lanes = ProceduralLane(make_player_factory(log, created))
+    lanes.start()
+    lanes.deliver(lanes.epoch, motion, "A")
+    time.sleep(0.15)
+    player = lanes.player
+    clip_start = player._clip_start
+    before = len(log)
+    last_sent = log[-1][4]
+    lanes.set_sending(False)
+    time.sleep(0.2)
+    muted = log[before:]
+    # The tick in flight when the flag flipped may still send one present=1.
+    held = [e for e in muted if e[1] == 0.0]
+    rep.check(len(held) == 1 and muted[-1][1] == 0.0 and len(muted) <= 2,
+              f"Stop sending: {len(muted)} packet(s) after the switch, the last one present=0, then silence")
+    rep.check(held and held[0][4][1:] == (muted[0][4][1:] if len(muted) == 2 else last_sent[1:]),
+              "... carrying the last pose sent")
+    rep.check(player.current is not None and player.current.label == "A" and player._clip_start == clip_start,
+              "the clip plays on while muted (same clip, same clock)")
+    n = len(log)
+    lanes.set_sending(True)
+    time.sleep(0.1)
+    rep.check(len(log) > n and all(e[1] == 1.0 for e in log[n:]), "Resume sending: present=1 again")
+
+    lanes.set_sending(False)
+    time.sleep(0.05)
+    err = lanes.restart_player(carry=True)
+    n = len(log)
+    time.sleep(0.15)
+    rep.check(err is None and lanes.player is not player and lanes.player.sending is False and len(log) == n,
+              "a restarted player inherits the mute: it plays, but sends nothing")
+    err = lanes.restart_player(carry=False)
+    rep.check(err is None and len(log) == n, "Stop playback while muted: nothing more is sent")
+    lanes.set_sending(True)
+    lanes.shutdown()
+
+
+# ---- 4 ---------------------------------------------------------------------------
+
 def check_in_flight(rt: Retargeter, rep: Report) -> None:
-    print("\n3. A generation in flight across a lane switch")
+    print("\n4. A generation in flight across Stop playback")
     log: list = []
     created: list = []
     events: queue.Queue = queue.Queue()
-    lanes = LaneController(FakePipeline(log), make_player_factory(log, created), send_handoff=lambda _c: None)
-    lanes.to_prompt()
+    lanes = ProceduralLane(make_player_factory(log, created))
+    lanes.start()
 
     def wait_for(kind: str, item_id: int, timeout: float = 10.0):
         deadline = time.perf_counter() + timeout
@@ -230,19 +334,17 @@ def check_in_flight(rt: Retargeter, rep: Report) -> None:
         worker.submit(second)
         got, _ = wait_for("generating", 1)
         rep.check(got is not None, "the first request is generating (fake Spark, 1 s)")
-        err = lanes.to_tracking(None)
-        rep.check(err is None and lanes.lane == TRACKING, "switched to Tracking while it is in flight")
+        err = lanes.restart_player(carry=False)
+        rep.check(err is None, "Stop playback while it is in flight")
         fetched, _ = wait_for("fetched", 1)
         rep.check(fetched is not None and fetched[3] is False,
-                  "the in-flight request finishes but is NOT delivered to a player")
+                  "the in-flight request finishes but is NOT delivered to the player")
         rep.check(len(cache.entries()) == 1, f"... and lands in the cache ({len(cache.entries())} clip)")
         cancelled, _ = wait_for("cancelled", 2)
         rep.check(cancelled is not None and fake.requests == 1,
                   f"the request waiting behind it is cancelled, never sent (Spark saw {fake.requests} request)")
-        rep.check(not any(tag == "prompt" for tag, _p in log), "nothing was ever sent by the procedural lane")
+        rep.check(not presents(log, "prompt"), "nothing was ever sent by the procedural lane")
 
-        # Back in the procedural lane, the same prompt is a cache hit and plays.
-        lanes.to_prompt()
         third = Item(id=3, title=req1.prompt, epoch=lanes.epoch, request=req1)
         worker.submit(third)
         fetched, _ = wait_for("fetched", 3)
@@ -253,63 +355,14 @@ def check_in_flight(rt: Retargeter, rep: Report) -> None:
         lanes.shutdown()
 
 
-# ---- 4 ---------------------------------------------------------------------------
-
-def _udp_listener() -> socket.socket:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    s.settimeout(2.0)
-    return s
-
-
-def check_handoff_packets(rep: Report) -> None:
-    print("\n4. Handoff packets (real UDP)")
-    from pythonosc.osc_message import OscMessage
-
-    pose_rx, face_rx = _udp_listener(), _udp_listener()
-    params = {"pose_ip": "127.0.0.1", "pose_port": pose_rx.getsockname()[1],
-              "face_ip": "127.0.0.1", "face_port": face_rx.getsockname()[1]}
-    bones = [BoneTransform(name=n, rotation={"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
-                           position={"x": float(k), "y": 0.0, "z": 0.0}) for k, n in enumerate(STREAMED_BONES)]
-    head = {"headYaw": 0.2, "headPitch": -0.1, "headRoll": 0.05}
-    own_encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, port=params["pose_port"])
-    stub = SimpleNamespace(pose_smoother=SimpleNamespace(_state={b.name: b for b in bones}),
-                           head_smoother=SimpleNamespace(_state=dict(head)),
-                           pose_encoder=own_encoder)
-    send_tracking_handoff(stub, params)
-    try:
-        pose_msg = OscMessage(pose_rx.recv(65536))
-        args = pose_msg.params
-        face = face_rx.recv(65536)
-    except socket.timeout:
-        rep.check(False, "handoff packets received")
-        return
-    finally:
-        pose_rx.close()
-        face_rx.close()
-    rep.check(len(args) == 421 and args[0] == 0.0 and args[1] == 0.0 and abs(args[1 + 7 * 59] - 59.0) < 1e-6,
-              f"pose: {len(args)} floats, present={args[0]}, the last sent pose in send order")
-    # Literal names, not the constants: the handoff must land on the live lane's
-    # subjects, whatever live_link/subjects.py says.
-    rep.check(pose_msg.address == "/kai/pose/Kai_LiveTracking", f"pose: OSC address {pose_msg.address!r}")
-    rep.check(b"Kai_LiveTracking_Face" in face and b"Kai_ProceduralGen" not in face,
-              "face: subject Kai_LiveTracking_Face")
-    values = struct.unpack("!61f", face[-61 * 4:])
-    by_name = dict(zip(CHANNEL_ORDER, values))
-    head_ok = all(abs(by_name[k] - v) < 1e-6 for k, v in head.items())
-    rest_zero = all(v == 0.0 for k, v in by_name.items() if k not in head)
-    rep.check(head_ok and rest_zero, "face: the held head curves, every blendshape neutral (0)")
-    rep.check(own_encoder.client._sock.fileno() == -1, "the stopped conductor's pose socket is closed")
-
-
 # ---- 5 ---------------------------------------------------------------------------
 
 def check_queue_edit(motion, rep: Report) -> None:
     print("\n5. Queue editing and player restart")
     log: list = []
     created: list = []
-    lanes = LaneController(FakePipeline(log), make_player_factory(log, created), send_handoff=lambda _c: None)
-    lanes.to_prompt()
+    lanes = ProceduralLane(make_player_factory(log, created))
+    lanes.start()
     clips = {name: held_in_place(motion) for name in "ABCD"}   # distinct objects, as the GUI hands over
     for name in "ABCD":
         lanes.deliver(lanes.epoch, clips[name], name)
@@ -372,10 +425,12 @@ def main() -> int:
     rt = Retargeter(load_soma77())
     lane = Lane(KimodoClient("http://127.0.0.1:1"), ClipCache(Path(tempfile.gettempdir()) / "unused"), rt)
     motion, _conv = lane.motion_from_npz(REAL_FIXTURE.read_bytes())
+    assert len(STREAMED_BONES) == 60
     rep = Report()
-    check_handoff(motion, rep)
+    check_side_by_side(motion, rep)
+    check_tracking_mute(rep)
+    check_procedural_mute(motion, rep)
     check_in_flight(rt, rep)
-    check_handoff_packets(rep)
     check_queue_edit(motion, rep)
     check_text_and_hold(motion, rep)
     print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (gui checks 1-6)")

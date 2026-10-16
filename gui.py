@@ -1,18 +1,20 @@
 """
 gui.py - Tkinter control surface for both motion lanes.
 
-Two tabs, and the tab IS the lane switch:
+Two tabs, one per lane - views only, showing a tab starts or stops nothing:
 
-    Tracking   the webcam lane: drives an unmodified Conductor (conductor.py), exactly
-               as this GUI always has.
+    Tracking   the webcam lane: drives a Conductor (conductor.py), exactly as this GUI
+               always has.
     Prompt     the procedural lane: a front end to procedural_conductor's pieces
                (Lane, parse_prompt, LoopPlayer) - a prompt goes to the Spark (or the
                cache), is retargeted and played into Unreal.
 
-Both lanes send to the same ports (OSC 9001, Live Link Face 11111), so only one may
-ever send at a time. LaneController below owns that rule: the old sender is stopped
-completely (thread joined, camera released, sockets closed) before the new one starts,
-and a sender that will not stop blocks the switch instead of overlapping it.
+Both lanes run and send at the same time (2026-10-16): same ports (OSC 9001, Live Link
+Face 11111), each to its own Live Link subjects (live_link/subjects.py), and Unreal
+picks or mixes them. The status report along the bottom has one row per lane, and a
+button that mutes that lane ("Stop sending") without stopping it: the lane's last
+frame goes out once more with present=0, so Unreal holds it, then nothing until
+Resume. Stopping a lane (camera Stop, Stop playback) leaves the same held frame.
 
 This is still a WRAPPER. It reimplements no tracking, solving, retargeting or network
 logic. The webcam lane is reached through:
@@ -24,17 +26,17 @@ logic. The webcam lane is reached through:
 Conductor owns the camera and calls cv2.imshow()/cv2.waitKey() itself, so getting
 frames into a Tk widget and stopping the pipeline cleanly both go through a small set
 of monkeypatches installed on the shared cv2 module before the first Conductor is
-ever constructed - see install_cv2_patches(). conductor.py, pose_solver.py and the
-mediapipe_*_capture.py modules are unmodified; `python conductor.py --debug --camera 1`
-behaves exactly as before.
+ever constructed - see install_cv2_patches(). Conductor has one hook for this GUI, its
+`sending` flag (the mute); `python conductor.py --debug --camera 1` behaves exactly as
+before.
 
 The procedural lane is reached through procedural_conductor.Lane.fetch_detailed() and
-player.LoopPlayer.clear_pending(), two small hooks added for this GUI (each explained
-where it is defined); the CLI behaves exactly as before.
+player.LoopPlayer.clear_pending() / .sending / .hold_last(), small hooks added for this
+GUI (each explained where it is defined); the CLI behaves exactly as before.
 
 Threads (CLAUDE.md, "gui.py"): Tk widgets are only ever touched on the main thread.
 Everything else - the conductor loop, the 60 Hz player, generation, the Spark health
-check, and every lane switch or stop that joins a thread - runs on its own thread and
+check, and every stop or restart that joins a thread - runs on its own thread and
 reports back through one event queue the main thread drains via root.after.
 
 Run with the module's venv interpreter, from the module root (the .task model is
@@ -46,7 +48,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import queue
-import socket
 import sys
 import threading
 import time
@@ -76,16 +77,14 @@ from mediapipe.tasks.python.vision import drawing_utils
 from conductor import Conductor, LIVE_LINK_FACE_PORT, POSE_OSC_PORT  # noqa: E402
 # Disabled, kept on purpose: see CLAUDE.md, "head_pose_capture.py - disabled".
 # from head_pose_capture import HeadPoseCapture
-from live_link.face import LiveLinkFaceEncoder  # noqa: E402
-from live_link.pose_osc import LiveLinkPoseOSCEncoder  # noqa: E402
-from live_link.subjects import LIVE_TRACKING  # noqa: E402
+from live_link.subjects import LIVE_TRACKING, PROCEDURAL_GEN  # noqa: E402
 from mediapipe_holistic_capture import MediaPipeHolisticCapture  # noqa: E402
 from pose_solver import ROOT_DEFAULT_FOV_DEG  # noqa: E402  (read-only: the root translation's default FOV)
 
 from procedural_animation.procedural_conductor import (  # noqa: E402
     DEFAULT_SEED, Fetched, Lane, load_bvh_motion, parse_prompt,
 )
-from procedural_animation.retarget import STREAMED_BONES, Retargeter, RetargetedMotion  # noqa: E402
+from procedural_animation.retarget import Retargeter, RetargetedMotion  # noqa: E402
 from procedural_animation.source_skeletons import load_soma77  # noqa: E402
 from remote_kimodo_service import kimodo_contract as contract  # noqa: E402
 from remote_kimodo_service.clip_cache import DEFAULT_CACHE_DIR, CacheEntry, ClipCache  # noqa: E402
@@ -217,6 +216,17 @@ class PipelineController:
         self.params: dict | None = None      # what the current/last Conductor was built with
         self._thread: threading.Thread | None = None
         self._construction_error: str | None = None
+        # The status report's Stop/Resume sending. Kept here, not only on the conductor,
+        # so it survives a restart (a new Conductor starts muted if this is off).
+        self.sending = True
+
+    def set_sending(self, on: bool) -> None:
+        """Main thread. The conductor reads .sending every frame and sends the held
+        present=0 frame itself (see conductor.py), so this only flips the flags."""
+        self.sending = on
+        conductor = self.conductor
+        if conductor is not None:
+            conductor.sending = on
 
     @property
     def is_running(self) -> bool:
@@ -224,8 +234,7 @@ class PipelineController:
 
     @property
     def thread_alive(self) -> bool:
-        """Running OR still constructing (model load, camera open) - either way it may
-        send, so a lane switch must stop it."""
+        """Running OR still constructing (model load, camera open)."""
         return self._thread is not None and self._thread.is_alive()
 
     def take_construction_error(self) -> str | None:
@@ -287,6 +296,7 @@ class PipelineController:
             conductor.pose_solver.ground_lock = params.get("ground_lock", True)
             conductor.pose_solver.root_gain = params.get("root_gain", 1.0)
             conductor.pose_solver.camera_fov_deg = params.get("camera_fov_deg", ROOT_DEFAULT_FOV_DEG)
+            conductor.sending = self.sending
         except Exception as exc:  # noqa: BLE001 - reported to the GUI thread, not swallowed
             self._construction_error = str(exc)
             return
@@ -303,6 +313,8 @@ class PipelineController:
         self._thread.join(timeout=join_timeout)
         stopped = not self._thread.is_alive()
         if stopped:
+            if self.conductor is not None:
+                send_tracking_hold(self.conductor)
             self.conductor = None
             self._thread = None
         return stopped
@@ -316,35 +328,22 @@ def _close_osc_client(client) -> None:
         sock.close()
 
 
-def send_tracking_handoff(conductor: Conductor, params: dict) -> None:
-    """Called once the webcam lane has stopped, before the procedural lane starts.
-
-    Conductor.run() sends nothing when it stops (it only sends present=0 while running
-    and tracking is lost), so without this Unreal would keep the last webcam pose
-    flagged present=1 until the first generated clip arrives - and the MetaHuman's face
-    would keep the last webcam expression. This sends the same "tracking lost" signal
-    the player sends on its own stop:
-      - the pose the conductor last sent (all 60 bones, from its pose smoother's state,
-        in send order), once more with present=0;
-      - one Live Link Face packet with neutral blendshapes that keeps the head curves
-        the conductor last sent, so the head does not snap while the body holds.
-    Reads two private attributes of the stopped conductor (pose_smoother._state,
-    head_smoother._state) - the same kind of read-only reach-in as the calibration
-    button's conductor._last_valid_world_landmarks. Also closes the conductor's pose
-    socket, which Conductor.run() leaves open."""
-    bones = list(conductor.pose_smoother._state.values())
-    if len(bones) == len(STREAMED_BONES):          # empty if no frame was ever processed
-        encoder = LiveLinkPoseOSCEncoder(LIVE_TRACKING.pose, ip=params["pose_ip"], port=params["pose_port"])
-        try:
-            encoder.send(bones, present=False)
-        finally:
-            _close_osc_client(encoder.client)
-    head = dict(conductor.head_smoother._state)    # headYaw/Pitch/Roll as last sent
-    if head:
-        packet = LiveLinkFaceEncoder(name=LIVE_TRACKING.face).encode(head)  # every other channel -> 0.0 = neutral
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.sendto(packet, (params["face_ip"], params["face_port"]))
-    _close_osc_client(conductor.pose_encoder.client)
+def send_tracking_hold(conductor: Conductor) -> None:
+    """Called once the webcam lane's thread has stopped (Stop, Apply & Restart, window
+    close). Conductor.run() sends nothing when it stops, so without this Unreal would keep
+    the last webcam pose flagged present=1. This sends the pose the conductor last sent
+    once more with present=0, so Kai_LiveTracking holds it - unless that already happened
+    (the lane was muted). The face channel sends nothing more: Unreal keeps the last
+    expression (Malte, 2026-10-16). Also closes the conductor's pose socket, which
+    Conductor.run() leaves open. A send that fails is not an error worth stopping for."""
+    try:
+        if conductor.last_sent_bones and not conductor.holding:
+            conductor.pose_encoder.send(conductor.last_sent_bones, present=False)
+            conductor.holding = True
+    except OSError:
+        pass
+    finally:
+        _close_osc_client(conductor.pose_encoder.client)
 
 
 # ---- procedural lane: the clips the Prompt tab shows -------------------------
@@ -365,7 +364,7 @@ class Item:
     Owned by the main thread; the worker only reads request/file/epoch/cancelled."""
     id: int
     title: str
-    epoch: int                          # LaneController.epoch it was queued in
+    epoch: int                          # ProceduralLane.epoch it was queued in
     request: contract.GenerationRequest | None = None
     file: Path | None = None            # a BVH / NPZ played offline (Library, Play file...)
     details: str = ""
@@ -452,142 +451,101 @@ def held_in_place(motion: RetargetedMotion) -> RetargetedMotion:
     return dataclasses.replace(motion, pelvis_pos=pelvis)
 
 
-# ---- procedural lane: the lane switch, generation and health threads -----------
+# ---- procedural lane: the player, generation and health threads -----------------
 # Tk-free on purpose: tests/gui_checks.py drives these with stub senders.
 
-TRACKING, PROMPT, SWITCHING = "tracking", "prompt", "switching"
+TRACKING, PROMPT = "tracking", "prompt"     # the two lanes (status report rows)
 
 
-class LaneController:
-    """The one place that decides who sends to 9001/11111.
+class ProceduralLane:
+    """The generated-motion lane's player, for the GUI.
 
-    lane is TRACKING, PROMPT or SWITCHING. A switch stops the old sender completely
-    (thread joined) before the new one is created; if the old one will not stop, the
-    switch is refused and the old lane stays. epoch numbers a playback session: every
-    switch and every Stop bumps it, and a clip only reaches the player if it was queued
-    in the current epoch - which is how a generation still in flight when the lane
-    changes finishes into the cache but is never played.
+    Both lanes run side by side (2026-10-16): each sends to its own Live Link subjects,
+    so nothing here stops the webcam lane, and nothing there stops this. The player
+    lives as long as the window (start() once); restart_player() replaces it for new
+    send settings or for Stop playback. epoch numbers a playback session: Stop playback
+    bumps it, and a clip only reaches the player if it was queued in the current epoch -
+    which is how a generation still in flight across a Stop finishes into the cache but
+    is never played. sending is the status report's Stop/Resume sending; every new player
+    inherits it.
 
-    switch/stop methods block (they join threads): call them from a background thread,
-    never the Tk thread. `lock` guards (lane, player, epoch); it is only ever held for
-    a few statements, never across a join."""
+    start/restart/shutdown block (they join threads): call them from a background
+    thread, never the Tk thread. `lock` guards (player, epoch, sending, busy); it is held
+    for a few statements and while a new player is made and started, never across a
+    join."""
 
-    def __init__(self, pipeline, make_player: Callable[[], LoopPlayer],
-                 send_handoff: Callable[[object], None]) -> None:
-        self.pipeline = pipeline               # PipelineController (or a test stub)
+    def __init__(self, make_player: Callable[[], LoopPlayer]) -> None:
         self.make_player = make_player
-        self.send_handoff = send_handoff       # send_tracking_handoff, bound to the params
         self.lock = threading.Lock()
-        self.lane = TRACKING
         self.player: LoopPlayer | None = None
         self.epoch = 0
-        self.tracking_was_running = False      # restart the webcam on return to Tracking?
+        self.sending = True
+        self.busy = False                      # a restart is replacing the player
 
-    # -- switches ----------------------------------------------------------
-    def to_prompt(self) -> str | None:
-        """Tracking -> Prompt. Returns None, or a one-line reason the switch was refused."""
-        with self.lock:
-            if self.lane != TRACKING:
-                return f"cannot switch to the procedural lane while {self.lane}"
-            self.lane = SWITCHING
-        was_running = self.pipeline.thread_alive
-        conductor = self.pipeline.conductor
-        if not self.pipeline.stop():
-            with self.lock:
-                self.lane = TRACKING
-            return "the webcam thread did not stop within 2 s (camera hung?) - procedural lane not started"
-        self.tracking_was_running = was_running
-        handoff_error = None
-        if conductor is not None:
-            try:
-                self.send_handoff(conductor)
-            except OSError as e:
-                handoff_error = f"handoff packet not sent ({e})"
-        try:
-            player = self.make_player()
-            player.start()
-        except Exception as e:  # noqa: BLE001 - bad IP/port: report, never a traceback
-            with self.lock:
-                self.lane = TRACKING
-            return f"procedural player could not start: {type(e).__name__}: {e}"
-        with self.lock:
-            self.player = player
-            self.epoch += 1
-            self.lane = PROMPT
-        return handoff_error
+    def start(self) -> str | None:
+        """The first player. Returns None, or a one-line reason it could not start."""
+        return self.restart_player(carry=False)
 
-    def to_tracking(self, params: dict | None) -> str | None:
-        """Prompt -> Tracking. params: restart the webcam lane with these, or None to
-        leave it stopped. Returns None, or a one-line reason the switch was refused."""
+    def set_sending(self, on: bool) -> None:
+        """Any thread. The player sends the held present=0 frame itself, on its next tick."""
         with self.lock:
-            if self.lane != PROMPT:
-                return f"cannot switch to the webcam lane while {self.lane}"
-            self.lane = SWITCHING
-            self.epoch += 1
-            player = self.player
-        if player is not None and not self._stop_player(player):
-            with self.lock:
-                self.lane = PROMPT
-            return "the procedural player did not stop within 2 s - webcam lane not started"
-        with self.lock:
-            self.player = None
-            self.lane = TRACKING
-        if params is not None:
-            self.pipeline.start(params)
-        return None
+            self.sending = on
+            if self.player is not None:
+                self.player.sending = on
 
     @staticmethod
     def _stop_player(player: LoopPlayer) -> bool:
         """LoopPlayer.stop() joins with a timeout but does not say whether the thread
         ended; its thread is private, so this reads it (a stop that silently failed
-        would mean two senders)."""
+        would mean two players sending)."""
         player.stop()
         return not player._thread.is_alive()
 
-    # -- inside the procedural lane --------------------------------------------
     def restart_player(self, carry: bool) -> str | None:
         """Replace the player (new send settings, or Stop playback). carry=True hands
         the current clip (from its start) and the queued ones to the new player;
-        carry=False is Stop: everything stops, and the epoch moves on so a clip still
-        generating will not start playing afterwards."""
+        carry=False is Stop: everything stops (the old player leaves its held present=0
+        frame), and the epoch moves on so a clip still generating will not start
+        playing afterwards."""
         with self.lock:
-            if self.lane != PROMPT or self.player is None:
-                return "the procedural lane is not active"
+            if self.busy:
+                return "the procedural player is already restarting"
             old = self.player
-            self.lane = SWITCHING
+            self.busy = True
             if not carry:
                 self.epoch += 1
-        clips = []
-        if carry:
-            # Drain FIRST: with nothing pending the 60 Hz thread cannot take a new clip,
-            # so `current` is stable from here on. Read the other way round, a clip taken
-            # in between would be in neither list - lost.
-            pending = old.clear_pending()
-            current = old.current
-            clips = ([current] if current is not None else []) + pending
-        if not self._stop_player(old):
-            with self.lock:
-                self.lane = PROMPT
-            return "the procedural player did not stop within 2 s"
         try:
-            new = self.make_player()
-            for clip in clips:
-                new.enqueue(clip.motion, clip.label)
-            new.start()
-        except Exception as e:  # noqa: BLE001
+            clips = []
+            if old is not None:
+                if carry:
+                    # Drain FIRST: with nothing pending the 60 Hz thread cannot take a new
+                    # clip, so `current` is stable from here on. Read the other way round,
+                    # a clip taken in between would be in neither list - lost.
+                    pending = old.clear_pending()
+                    current = old.current
+                    clips = ([current] if current is not None else []) + pending
+                if not self._stop_player(old):
+                    return "the procedural player did not stop within 2 s"
             with self.lock:
-                self.player = None
-                self.lane = PROMPT
-            return f"procedural player could not start: {type(e).__name__}: {e}"
-        with self.lock:
-            self.player = new
-            self.lane = PROMPT
-        return None
+                try:
+                    new = self.make_player()
+                    new.sending = self.sending
+                    for clip in clips:
+                        new.enqueue(clip.motion, clip.label)
+                    new.start()
+                except Exception as e:  # noqa: BLE001 - bad IP/port: report, never a traceback
+                    self.player = None
+                    return f"procedural player could not start: {type(e).__name__}: {e}"
+                self.player = new
+            return None
+        finally:
+            with self.lock:
+                self.busy = False
 
     def deliver(self, epoch: int, motion: RetargetedMotion, label: str) -> bool:
         """From the generation thread: play this clip if its session is still current."""
         with self.lock:
-            if self.lane != PROMPT or self.player is None or epoch != self.epoch:
+            if self.busy or self.player is None or epoch != self.epoch:
                 return False
             self.player.enqueue(motion, label)
             return True
@@ -598,32 +556,30 @@ class LaneController:
         current clip just plays one more pass (or, with loop off, the next clip starts a
         tick later) - nothing is lost or played twice."""
         with self.lock:
-            if self.player is None:
+            if self.busy or self.player is None:
                 return
             for clip in arrange(self.player.clear_pending()):
                 self.player.enqueue(clip.motion, clip.label)
 
     def shutdown(self) -> None:
-        """Window close: stop whichever lane is sending."""
+        """Window close: stop the player (it leaves its held present=0 frame)."""
         with self.lock:
             player, self.player = self.player, None
-            self.lane = SWITCHING
             self.epoch += 1
         if player is not None:
             self._stop_player(player)
-        self.pipeline.stop()
 
 
 class GenerationWorker:
     """procedural_conductor's `generation` thread, for the GUI: ONE request in flight,
     FIFO. cache -> HTTP -> validate -> retarget -> cache write (all inside
-    Lane.fetch_detailed) -> LaneController.deliver. Every outcome is posted as an event;
+    Lane.fetch_detailed) -> ProceduralLane.deliver. Every outcome is posted as an event;
     nothing here ever raises out of the thread or touches Tk."""
 
-    def __init__(self, get_lane: Callable[[], Lane], lanes: LaneController,
+    def __init__(self, get_lane: Callable[[], Lane], procedural: ProceduralLane,
                  post: Callable[[str, object], None], stay_in_place: Callable[[], bool]) -> None:
         self.get_lane = get_lane
-        self.lanes = lanes
+        self.procedural = procedural
         self.post = post
         self.stay_in_place = stay_in_place
         self._jobs: queue.Queue[Item | None] = queue.Queue()
@@ -641,7 +597,7 @@ class GenerationWorker:
             self._process(item)
 
     def _process(self, item: Item) -> None:
-        if item.cancelled or item.epoch != self.lanes.epoch:
+        if item.cancelled or item.epoch != self.procedural.epoch:
             self.post("cancelled", item.id)
             return
         self.post("generating", (item.id, time.perf_counter()))
@@ -670,7 +626,7 @@ class GenerationWorker:
         if self.stay_in_place():
             motion = held_in_place(motion)
             timing["held"] = True
-        delivered = not item.cancelled and self.lanes.deliver(item.epoch, motion, item.title)
+        delivered = not item.cancelled and self.procedural.deliver(item.epoch, motion, item.title)
         self.post("fetched", (item.id, motion, timing, delivered))
 
 
@@ -883,9 +839,9 @@ class App:
         self._fps_enabled = tk.BooleanVar(value=True)
         self._dirty_while_running = False
         self._calibration_applied = False  # so one finished calibration writes the spinbox once
-        self._busy = False                 # a lane switch / stop / restart is running in the background
+        self._tracking_busy = False        # a camera stop / restart is joining a thread
+        self._prompt_busy = False          # a player restart / Stop playback is joining one
         self._closing = False
-        self._ignore_tab_event = False
         self._tick = 0
 
         # ---- procedural lane --------------------------------------------------
@@ -893,7 +849,7 @@ class App:
         self._lane = Lane(KimodoClient(DEFAULT_SPARK_URL, timeout=DEFAULT_SPARK_TIMEOUT_S),
                           ClipCache(DEFAULT_CACHE), self._retargeter)
         self._player_settings: dict = {}
-        self.lanes = LaneController(self.controller, self._make_player, self._send_handoff)
+        self.procedural = ProceduralLane(self._make_player)
         self.items: dict[int, Item] = {}
         self._next_item_id = 1
         self.queue_ids: list[int] = []     # waiting/generating/ready, in play order
@@ -910,11 +866,18 @@ class App:
         self._stay_in_place = False
         self._speed_now = DEFAULT_SPEED
 
+        # Before the layout: showing a tab (which the layout does) pokes the health poller.
+        self.worker = GenerationWorker(lambda: self._lane, self.procedural, self._post, lambda: self._stay_in_place)
+        self.health = HealthPoller(lambda: self._lane.client, self._post)
+
         self._build_layout()
         set_skeleton_overlay_enabled(self._skeleton_enabled.get())
 
-        self.worker = GenerationWorker(lambda: self._lane, self.lanes, self._post, lambda: self._stay_in_place)
-        self.health = HealthPoller(lambda: self._lane.client, self._post)
+        # The procedural player runs from the start (both lanes side by side); it sends
+        # nothing until a clip is queued.
+        self._player_settings = self._collect_player_settings() or {}
+        self._prompt_busy = True
+        self._in_background("player-start", self.procedural.start, self._player_started)
 
         self.root.bind("<Configure>", self._on_root_configure)
         self.root.after_idle(self._fit_height_to_video)
@@ -1004,10 +967,23 @@ class App:
         root_frame.pack(fill="both", expand=True, padx=10, pady=10)
         self._root_frame = root_frame
 
-        # Who owns the ports right now, always visible whatever the tab.
-        self.lane_strip = tk.Label(root_frame, text="", bg=BG, fg=FG_DIM, font=FONT_MONO_BOLD, anchor="w")
-        self.lane_strip.pack(side="bottom", fill="x", pady=(6, 0))
-        self._lane_strip_text = ""
+        # The status report: one row per lane, always visible whatever the tab. Both lanes
+        # may send at once (each to its own Live Link subjects); each row's button mutes
+        # that lane without stopping it.
+        status = tk.Frame(root_frame, bg=BG)
+        status.pack(side="bottom", fill="x", pady=(6, 0))
+        status.columnconfigure(1, weight=1)
+        self.status_rows: dict[str, tuple[tk.Label, ttk.Button]] = {}
+        self._status_texts: dict[str, tuple] = {}
+        for row, (lane, title) in enumerate(((TRACKING, "Live tracking"), (PROMPT, "Procedural"))):
+            tk.Label(status, text=title, bg=BG, fg=FG, font=FONT_MONO_BOLD, width=14,
+                     anchor="w").grid(row=row, column=0, sticky="w")
+            text = tk.Label(status, text="", bg=BG, fg=FG_DIM, font=FONT_MONO_BOLD, anchor="w")
+            text.grid(row=row, column=1, sticky="ew")
+            button = ttk.Button(status, text="Stop sending", width=15,
+                                command=lambda lane=lane: self._on_toggle_sending(lane))
+            button.grid(row=row, column=2, sticky="e", padx=(6, 0), pady=1)
+            self.status_rows[lane] = (text, button)
 
         self.notebook = ttk.Notebook(root_frame)
         self.notebook.pack(fill="both", expand=True)
@@ -1713,7 +1689,7 @@ class App:
         return params
 
     def _on_start(self) -> None:
-        if self._busy or self.lanes.lane != TRACKING:
+        if self._tracking_busy or self.controller.thread_alive:
             return
         params = self._collect_params()
         if params is None:
@@ -1736,17 +1712,17 @@ class App:
             self._clear_restart_dirty()
             return
         if not self.controller.thread_alive:
-            return  # stopped again (lane switch) before it finished starting
+            return  # stopped again before it finished starting
         # Still constructing (model load / camera open) - keep polling.
         self.root.after(200, self._check_startup)
 
     def _on_stop(self) -> None:
         self.stop_btn.configure(state="disabled")
         self.status_var.set("stopping...")
-        self._busy = True
+        self._tracking_busy = True
 
         def done(stopped) -> None:
-            self._busy = False
+            self._tracking_busy = False
             self.status_var.set("stopped" if stopped is True else "stop timed out - camera may still be held")
             self.start_btn.configure(state="normal")
             self._clear_restart_dirty()
@@ -1758,7 +1734,7 @@ class App:
             return
         self.apply_restart_btn.configure(state="disabled")
         self.status_var.set("restarting...")
-        self._busy = True
+        self._tracking_busy = True
 
         def restart() -> bool:
             if not self.controller.stop():
@@ -1767,19 +1743,14 @@ class App:
             return True
 
         def done(ok) -> None:
-            self._busy = False
+            self._tracking_busy = False
             if ok is True:
                 self.root.after(200, self._check_startup)
             else:
                 self.status_var.set("stop timed out - camera may still be held")
         self._in_background("restart", restart, done)
 
-    # ---- the lane switch ---------------------------------------------------------
-
-    def _send_handoff(self, conductor: Conductor) -> None:
-        send_tracking_handoff(conductor, self.controller.params or {
-            "pose_ip": self.pose_ip_var.get(), "pose_port": int(self.pose_port_var.get()),
-            "face_ip": self.face_ip_var.get(), "face_port": int(self.face_port_var.get())})
+    # ---- both lanes: the status report, the procedural player -------------------
 
     def _collect_player_settings(self) -> dict | None:
         try:
@@ -1797,8 +1768,8 @@ class App:
         return s
 
     def _make_player(self) -> LoopPlayer:
-        """Called by LaneController on the switch thread, with the settings collected on
-        the Tk thread before the switch began."""
+        """Called by ProceduralLane on a background thread, with the settings collected on
+        the Tk thread before the start / restart began."""
         s = self._player_settings
         sender = Sender(s["pose_ip"], s["pose_port"], s["face_ip"], s["face_port"],
                         face=s["send_face"], dry_run=s["dry_run"], rate=s["rate"])
@@ -1812,97 +1783,46 @@ class App:
         player.on_start = on_start
         return player
 
-    def _on_tab_changed(self, _event=None) -> None:
-        if self._ignore_tab_event or self._closing:
-            return
-        want = PROMPT if self.notebook.select() == str(self.prompt_tab) else TRACKING
-        if want == self.lanes.lane:
-            return
-        if self._busy:   # a stop/restart is still joining a thread: switch afterwards
-            self._select_tab(self.lanes.lane)
-            return
-        self._begin_switch(want)
+    def _player_started(self, err) -> None:
+        self._prompt_busy = False
+        if err:
+            self.prompt_msg.configure(text=f"✗ {err}", foreground=ERROR)
+        self._render_status()
+        self._refresh_prompt_views()
 
-    def _select_tab(self, lane: str) -> None:
-        self._ignore_tab_event = True
-        self.notebook.select(self.prompt_tab if lane == PROMPT else self.tracking_tab)
-        self.root.update_idletasks()
-        self._ignore_tab_event = False
-
-    def _set_tabs_enabled(self, enabled: bool) -> None:
-        for tab in (self.tracking_tab, self.prompt_tab):
-            if not enabled and self.notebook.select() == str(tab):
-                continue
-            self.notebook.tab(tab, state="normal" if enabled else "disabled")
-
-    def _begin_switch(self, want: str) -> None:
-        if want == PROMPT:
-            settings = self._collect_player_settings()
-            if settings is None:
-                self._select_tab(TRACKING)
-                return
-            self._player_settings = settings
-            fn = self.lanes.to_prompt
+    def _on_toggle_sending(self, lane: str) -> None:
+        """The status report's button: mute or unmute one lane. The lane keeps running;
+        its own thread sends the held present=0 frame on its next frame / tick."""
+        if lane == TRACKING:
+            self.controller.set_sending(not self.controller.sending)
         else:
-            # Resume the webcam only if it was running (or starting) when we left it.
-            params = self._collect_params() if self.lanes.tracking_was_running else None
-            fn = lambda: self.lanes.to_tracking(params)  # noqa: E731
-        self._busy = True
-        self._set_tabs_enabled(False)
-        self._render_lane_strip()
-        self._in_background("lane-switch", fn, lambda err: self._end_switch(want, err))
+            self.procedural.set_sending(not self.procedural.sending)
+        self._render_status()
 
-    def _end_switch(self, want: str, error) -> None:
-        self._busy = False
-        self._set_tabs_enabled(True)
-        lane = self.lanes.lane
-        if lane != want:
-            self._select_tab(lane)
-            messagebox.showerror("Lane switch refused", str(error))
-        elif error:
-            self.prompt_msg.configure(text=str(error), foreground=WARN)
-        if lane == PROMPT and want == PROMPT:
-            self.status_var.set("stopped (procedural lane active)")
-            self.start_btn.configure(state="normal")
-            self.stop_btn.configure(state="disabled")
-            self._clear_restart_dirty()
-            self._show_placeholder("PROCEDURAL LANE ACTIVE")
+    def _on_tab_changed(self, _event=None) -> None:
+        """The tabs are views only (2026-10-16): showing one starts or stops nothing."""
+        if self._closing:
+            return
+        if self._tracking_tab_shown():
+            self.health.active.clear()
+            self._schedule_fit()
+        else:
             self._fit_prompt_height()
             self.health.active.set()
             self.health.poke()
             self._refresh_library()
             self.prompt_entry.focus_set()
-        elif lane == TRACKING and want == TRACKING:
-            self.health.active.clear()
-            # The clip stopped; nothing queued in that session will play.
-            self._retire_session()
-            if self.controller.thread_alive:
-                self.status_var.set("starting...")
-                self.start_btn.configure(state="disabled")
-                self.root.after(200, self._check_startup)
-            else:
-                self.status_var.set("stopped")
-                while True:   # a frame from before the switch must not reappear
-                    try:
-                        self.frame_queue.get_nowait()
-                    except queue.Empty:
-                        break
-            self._show_placeholder("NO SIGNAL")
-            self._schedule_fit()
-        self._render_lane_strip()
-        self._refresh_prompt_views()
+            self._refresh_prompt_views()
 
     # ---- Prompt tab actions ----------------------------------------------------
 
     def _new_item(self, title: str, **kw) -> Item:
-        item = Item(id=self._next_item_id, title=title, epoch=self.lanes.epoch, **kw)
+        item = Item(id=self._next_item_id, title=title, epoch=self.procedural.epoch, **kw)
         self._next_item_id += 1
         self.items[item.id] = item
         return item
 
     def _enqueue_item(self, item: Item) -> None:
-        if self.lanes.lane != PROMPT:
-            return
         self.queue_ids.append(item.id)
         self.worker.submit(item)
         self._refresh_prompt_views()
@@ -1932,9 +1852,9 @@ class App:
 
     def _on_loop_changed(self) -> None:
         # LoopPlayer reads .loop every tick: live, no restart.
-        with self.lanes.lock:
-            if self.lanes.player is not None:
-                self.lanes.player.loop = bool(self.loop_var.get())
+        with self.procedural.lock:
+            if self.procedural.player is not None:
+                self.procedural.player.loop = bool(self.loop_var.get())
 
     def _on_stay_changed(self) -> None:
         self._stay_in_place = bool(self.stay_var.get())
@@ -2011,27 +1931,27 @@ class App:
             ordered = set(order)
             out += [c for c in clips if id(c.motion) not in ordered and id(c.motion) not in drop]
             return out
-        self.lanes.rearrange(arrange)
+        self.procedural.rearrange(arrange)
 
     def _on_next(self) -> None:
-        with self.lanes.lock:
-            if self.lanes.player is not None:
-                self.lanes.player.skip()
+        with self.procedural.lock:
+            if self.procedural.player is not None:
+                self.procedural.player.skip()
 
     def _on_stop_playback(self) -> None:
-        if self._busy or self.lanes.lane != PROMPT:
+        if self._prompt_busy:
             return
-        self._busy = True
-        self._render_lane_strip()
+        self._prompt_busy = True
+        self._render_status()
 
         def done(err) -> None:
-            self._busy = False
+            self._prompt_busy = False
             self._retire_session()
             if err:
                 self.prompt_msg.configure(text=f"✗ {err}", foreground=ERROR)
-            self._render_lane_strip()
+            self._render_status()
             self._refresh_prompt_views()
-        self._in_background("stop-playback", lambda: self.lanes.restart_player(carry=False), done)
+        self._in_background("stop-playback", lambda: self.procedural.restart_player(carry=False), done)
 
     def _on_replay(self) -> None:
         old = self._selected(self.history_tree)
@@ -2084,7 +2004,7 @@ class App:
             self.library_tree.insert("", "end", iid=iid, values=values, tags=tags)
 
     def _on_prompt_apply(self) -> None:
-        if self._busy:
+        if self._prompt_busy:
             return
         try:
             url = self.spark_url_var.get().strip()
@@ -2105,16 +2025,16 @@ class App:
         self._refresh_library()
         restart_keys = ("pose_ip", "pose_port", "face_ip", "face_port", "rate", "send_face", "dry_run")
         changed = any(settings[k] != self._player_settings.get(k) for k in restart_keys)
-        if changed and self.lanes.lane == PROMPT:
+        if changed:
             self._player_settings = settings
-            self._busy = True
+            self._prompt_busy = True
 
             def done(err) -> None:
-                self._busy = False
+                self._prompt_busy = False
                 if err:
                     self.prompt_msg.configure(text=f"✗ {err}", foreground=ERROR)
-                self._render_lane_strip()
-            self._in_background("player-restart", lambda: self.lanes.restart_player(carry=True), done)
+                self._render_status()
+            self._in_background("player-restart", lambda: self.procedural.restart_player(carry=True), done)
         else:
             self._player_settings = settings
 
@@ -2132,7 +2052,7 @@ class App:
             item.motion = None   # the history keeps the facts, not the frames
 
     def _retire_session(self) -> None:
-        """The playback session ended (lane switch or Stop): the clip stopped, nothing
+        """The playback session ended (Stop playback): the clip stopped, nothing
         queued will play. A generation in flight finishes into the cache (its 'fetched'
         event comes back with delivered=False)."""
         if self.playing_id is not None:
@@ -2236,14 +2156,15 @@ class App:
     def _check_end_of_clip(self) -> None:
         """Loop off: after the last clip's pass, LoopPlayer stops sending, leaving the
         final frame flagged present=1. Send the 'tracking lost' signal once instead, the
-        same as a stop. Main thread, but the 60 Hz thread is idle at this point (no
-        clip); should a clip be enqueued in the same instant, Unreal sees one present=0
-        packet between two present=1 ones."""
-        player = self.lanes.player
-        if (self.lanes.lane != PROMPT or player is None or self._end_signalled
+        same as a stop (hold_last: nothing, if the lane is muted and already holding).
+        Main thread, but the 60 Hz thread is idle at this point (no clip); should a clip
+        be enqueued in the same instant, Unreal sees one present=0 packet between two
+        present=1 ones."""
+        player = self.procedural.player
+        if (player is None or self._end_signalled
                 or not player.finished.is_set() or player.current is not None or player.queued):
             return
-        player.sender.send_lost(player._last_bones)   # private: the pose it last sent
+        player.hold_last()
         self._end_signalled = True
         if self.playing_id is not None:
             self.items[self.playing_id].advance(PLAYED)
@@ -2277,12 +2198,12 @@ class App:
 
     def _render_now_playing(self) -> None:
         item = self.items.get(self.playing_id) if self.playing_id is not None else None
-        player = self.lanes.player
+        player = self.procedural.player
         if item is None or player is None:
             self.np_card.configure(highlightbackground=BORDER)
             self.np_badge.configure(text="■ NOTHING PLAYING", bg=BG_INPUT, fg=FG_DIM)
             self.np_title.configure(text="Type a prompt above, or queue a clip from the Library."
-                                    if self.lanes.lane == PROMPT else "The procedural lane is not active.",
+                                    if player is not None else "The procedural player is not running.",
                                     fg=FG_DIM)
             self.np_details.configure(text="")
             self.np_pass.configure(text="")
@@ -2302,31 +2223,52 @@ class App:
             self.np_pass.configure(text=f"pass {player.passes + 1} · {t:4.1f} / {duration:.1f} s"
                                         f"{' · loop' if player.loop else ''}")
 
-    def _render_lane_strip(self) -> None:
-        if self._busy:
-            text, colour = "… switching lanes / stopping - nothing new starts until the old sender has stopped", WARN
-        elif self.lanes.lane == TRACKING:
-            if self.controller.is_running:
-                text, colour = (f"▶ SENDING  webcam lane  →  pose {self.pose_ip_var.get()}:{self.pose_port_var.get()}"
-                                f" · face {self.face_ip_var.get()}:{self.face_port_var.get()}"), ACCENT
-            else:
-                text, colour = "■ sending nothing  (webcam lane stopped)", FG_DIM
-        elif self.lanes.lane == PROMPT:
-            s = self._player_settings
-            target = f"pose {s.get('pose_ip')}:{s.get('pose_port')}" + (
-                f" · face {s.get('face_ip')}:{s.get('face_port')}" if s.get("send_face") else " · face channel off")
-            player = self.lanes.player
-            if s.get("dry_run"):
-                text, colour = "■ procedural lane, DRY RUN - sending nothing", WARN
-            elif player is not None and player.current is not None:
-                text, colour = f"▶ SENDING  procedural lane  →  {target}", ACCENT
-            else:
-                text, colour = "■ procedural lane active, nothing playing", FG_DIM
+    def _render_status(self) -> None:
+        """The status report: what each lane sends, to where, right now."""
+        p = self.controller.params or {
+            "pose_ip": self.pose_ip_var.get(), "pose_port": self.pose_port_var.get(),
+            "face_ip": self.face_ip_var.get(), "face_port": self.face_port_var.get()}
+        live = (f"{LIVE_TRACKING.pose_address} → {p['pose_ip']}:{p['pose_port']}"
+                f" · {LIVE_TRACKING.face} → {p['face_ip']}:{p['face_port']}")
+        if self._tracking_busy:
+            row = "… stopping / restarting the camera", WARN
+        elif not self.controller.thread_alive:
+            row = "■ camera stopped - sending nothing", FG_DIM
+        elif not self.controller.sending:
+            row = "⏸ NOT SENDING - Unreal holds the last frame (present=0); tracking runs on", WARN
+        elif not self.controller.is_running:
+            row = "… starting the camera", FG_DIM
         else:
-            text, colour = "… switching lanes", WARN
-        if text != self._lane_strip_text:
-            self._lane_strip_text = text
-            self.lane_strip.configure(text=text, fg=colour)
+            row = f"▶ SENDING  {live}", ACCENT
+        self._set_status_row(TRACKING, row, self.controller.sending)
+
+        s = self._player_settings
+        gen = f"{PROCEDURAL_GEN.pose_address} → {s.get('pose_ip')}:{s.get('pose_port')}" + (
+            f" · {PROCEDURAL_GEN.face} → {s.get('face_ip')}:{s.get('face_port')}"
+            if s.get("send_face") else " · face channel off")
+        player = self.procedural.player
+        if self._prompt_busy or self.procedural.busy:
+            row = "… starting / restarting the player", WARN
+        elif player is None:
+            row = "✗ player not running - see the Prompt tab", ERROR
+        elif s.get("dry_run"):
+            row = "■ DRY RUN - sending nothing", WARN
+        elif not self.procedural.sending:
+            row = "⏸ NOT SENDING - Unreal holds the last frame (present=0); playback runs on", WARN
+        elif player.current is None:
+            row = "■ nothing playing", FG_DIM
+        else:
+            row = f"▶ SENDING  {gen}", ACCENT
+        self._set_status_row(PROMPT, row, self.procedural.sending)
+
+    def _set_status_row(self, lane: str, row: tuple[str, str], sending: bool) -> None:
+        state = (row, sending)
+        if self._status_texts.get(lane) == state:
+            return
+        self._status_texts[lane] = state
+        label, button = self.status_rows[lane]
+        label.configure(text=row[0], fg=row[1])
+        button.configure(text="Stop sending" if sending else "Resume sending")
 
     # ---- closing ------------------------------------------------------------
 
@@ -2335,7 +2277,10 @@ class App:
             return
         self._closing = True
         self.root.title("Mocap Conductor - stopping…")
-        self._in_background("shutdown", self.lanes.shutdown, lambda _r: self.root.destroy())
+        def shutdown() -> None:
+            self.procedural.shutdown()
+            self.controller.stop()
+        self._in_background("shutdown", shutdown, lambda _r: self.root.destroy())
 
     # ---- frame pump / FPS / event pump ---------------------------------------------
 
@@ -2350,14 +2295,14 @@ class App:
         except queue.Empty:
             frame = None
 
-        if frame is not None and self.lanes.lane == TRACKING:
+        if frame is not None and self._tracking_tab_shown():
             self._frame_times.append(time.perf_counter())
             self._render_frame(frame)
 
         # Detect a pipeline thread that died without going through Stop
         # (e.g. camera unplugged) and reflect it in the UI instead of
         # silently leaving Stop enabled for a thread that no longer exists.
-        if self.status_var.get() == "running" and not self.controller.is_running and not self._busy:
+        if self.status_var.get() == "running" and not self.controller.is_running and not self._tracking_busy:
             self.status_var.set("stopped (pipeline exited unexpectedly)")
             self.start_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
@@ -2369,7 +2314,7 @@ class App:
         self._check_end_of_clip()
         self._tick += 1
         if self._tick % self.PROMPT_REFRESH_EVERY == 0:
-            self._render_lane_strip()
+            self._render_status()
             if not self._tracking_tab_shown():
                 self._refresh_prompt_views()
         self.root.after(self.POLL_MS, self._poll)

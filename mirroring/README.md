@@ -37,7 +37,8 @@ describes what is actually implemented, not what is planned. Both lanes send to 
 same ports but each to its own Live Link subjects (2026-10-16; names in
 `live_link\subjects.py` at the module root, see CLAUDE.md, "Live Link subjects per lane"), so
 `conductor.py` and `procedural_conductor` may run at the same time; Unreal picks or
-mixes the subjects. Inside the GUI it is still one lane at a time (§2, the lane switch).
+mixes the subjects. Inside the GUI too: both lanes run at once, each with its own
+Stop/Resume sending (§2, the status report).
 
 ## 2. Current pipeline (live lane)
 
@@ -176,12 +177,11 @@ and the shared `live_link\` encoders live there, not in `mirroring\`):
 
 ### GUI control surface (`gui.py`)
 
-One Tkinter window with two tabs, and **the tab is the lane switch**: the Tracking tab
-is the webcam lane, the Prompt tab the generated-motion lane (§9), and only the lane
-whose tab shows may send to 9001/11111. A strip along the bottom always says who is
-sending, to where. (2026-10-16: the one-sender rule is lifted by decision, and each lane
-now has its own Live Link subjects; letting both send at once inside the GUI is a later
-step. Until then, the switch below is what the code does.) The GUI reimplements no tracking, solving, retargeting or network
+One Tkinter window with two tabs: the Tracking tab is the webcam lane, the Prompt tab
+the generated-motion lane (§9). The tabs are views only (2026-10-16): both lanes run and
+send at the same time, each to its own Live Link subjects, and a status report along the
+bottom says, per lane, what it sends to where, with a Stop/Resume sending button. The
+GUI reimplements no tracking, solving, retargeting or network
 logic: it drives a `Conductor` through its constructor and public attributes, and the
 procedural lane through the same pieces the CLI uses. `python conductor.py --debug
 --camera 1` and `procedural_conductor` keep working exactly as before.
@@ -221,7 +221,7 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
   new one; `namedWindow`/`resizeWindow` → no-ops) before ever constructing a
   `Conductor`, and runs `Conductor.run()` on a daemon thread, joined with a
   timeout (on a background thread, so the window never freezes) on
-  Stop/restart/lane switch/window-close so the camera is never left held by
+  Stop/restart/window-close so the camera is never left held by
   an orphaned thread.
 - `mediapipe_holistic_capture.py` takes the confidence thresholds as optional
   constructor kwargs, all defaulting to `0.5`. (`head_pose_capture.py` has the
@@ -263,22 +263,24 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
   travelling clip loops on the spot; rotations and the head channel are untouched. With
   loop off, the player sends present=0 after the last clip instead of freezing on it.
 
-#### The lane switch
+#### The status report: both lanes, each muted on its own (2026-10-16)
 
-As built (one lane at a time; the Tracking handoff goes to `Kai_LiveTracking`, the
-player's present=0 to `Kai_ProceduralGen`):
-
-- **Tracking → Prompt:** the conductor is stopped and joined (camera released). Then one
-  handoff: its last pose with present=0 (Conductor sends nothing when it stops) and a
-  Live Link Face packet with neutral blendshapes that keeps the head where it was. Only
-  then is the procedural player created.
-- **Prompt → Tracking:** the player stops (its last pose with present=0). The playing
-  clip ends; ready clips are "not played"; waiting requests are cancelled before they
-  are sent; **a request in flight finishes into the cache but is not played**. The
-  webcam restarts only if it was running when you left.
-- **A sender that will not stop blocks the switch** (2 s), and the tab flips back with
-  a message - never two senders at once. All of this runs off the Tk thread;
-  `tests\gui_checks.py` (module root) checks it offline (§9.13).
+- **Both lanes run at once.** The camera has Start/Stop (Tracking tab); the player runs
+  from window start to close and has Stop playback (Prompt tab). Neither stops the other.
+- **Stop sending** mutes a lane without stopping it (the camera and solve, or the
+  player's clock and queue, run on). The frame or tick it takes effect, the lane's last
+  pose sent goes out once more with present=0, so its subject holds that frame; then
+  nothing, the face channel included (Unreal keeps the last expression). **Resume
+  sending** continues with present=1 from wherever the lane is by then. The mute
+  survives a camera restart or a player restart.
+- **Stopping a lane** leaves the same held frame: camera Stop sends the conductor's
+  last pose with present=0 (Conductor sends nothing when it stops), the player its own
+  on stop and after the last clip with loop off - unless the lane was muted and is
+  already holding.
+- **Stop playback:** the playing clip ends; ready clips are "not played"; waiting
+  requests are cancelled before they are sent; **a request in flight finishes into the
+  cache but is not played**. All of this runs off the Tk thread; `tests\gui_checks.py`
+  (module root) checks it offline (§9.13).
 
 ### Orphaned files, kept but not live
 
@@ -549,7 +551,7 @@ MediaPipe and Kimodo (§9), since both drive the same Manny proxy.
   calibration up front, a scrollable restart-required Advanced section, clean
   Start/Stop with no orphaned camera handles). Prompt tab (2026-10-09): prompt, now
   playing, editable queue, history, cache library, Spark indicator, generation time per
-  clip. Switching tabs switches which lane sends, never both.
+  clip. Since 2026-10-16 both lanes send at once, each muted from the status report.
 - **Unreal head probe** (`tests/ue_head_probe.py`, §2) - known inputs in,
   MetaHuman bone rotations read back out of the editor.
 - **Generated-motion lane, Phase 0 + 1** (§9) - Kimodo SOMA77 clips retargeted onto
@@ -557,7 +559,7 @@ MediaPipe and Kimodo (§9), since both drive the same Manny proxy.
   head and root motion included); saved BVH clips play offline; prompts typed on the
   laptop are generated on the DGX Spark, cached, checked and played into Unreal
   through the unchanged encoders, plugin and MetaHuman setup. 56 offline acceptance
-  checks, including a real Kimodo clip; 26 more for the GUI's lane switch.
+  checks, including a real Kimodo clip; 34 more for the GUI's two lanes.
 
 ## 9. Generated-motion lane: Kimodo on the DGX Spark
 
@@ -907,10 +909,12 @@ the player's queue.
   - **Head → Live Link Face, UDP 11111:** a 61-channel packet with all blendshapes
     at 0 (Kimodo has no face) and `headYaw/Pitch/Roll` from
     `head_rotation_to_curves(head_rotation)`.
-  - **On stop:** the last pose once more with `present = 0.0` - the "tracking lost"
-    signal `conductor.py` sends while running when it loses the performer. (Conductor
-    itself sends nothing when it is stopped; the GUI sends that packet for it on a
-    lane switch.)
+  - **On stop:** the last pose sent once more with `present = 0.0` - the "tracking
+    lost" signal `conductor.py` sends while running when it loses the performer.
+    (Conductor itself sends nothing when it is stopped; the GUI sends that packet for
+    it on camera Stop.)
+  - **Muted** (`sending = False`, the GUI's Stop sending): the clock and queue run on;
+    the first muted tick sends that same present=0 packet (`hold_last`), then nothing.
 - **Queue editing (GUI):** `clear_pending()` takes the queued clips back out in order;
   the GUI removes or reorders and enqueues the rest again. The CLI never calls it.
 
@@ -967,11 +971,12 @@ No GPU, no Spark, no engine; 56 checks, exit code 1 on any failure. As in
 replace the Spark for offline REPL or GUI work:
 `.\venv\Scripts\python.exe -m remote_kimodo_service.fake_kimodo_server --delay 3`.
 
-The GUI's lane switch has its own offline checks (28, from the module root):
-`.\venv\Scripts\python.exe tests\gui_checks.py` - no overlap between the lanes'
-packets across Tracking → Prompt → Tracking, a hung webcam thread blocks the switch, a
-generation in flight lands in the cache unplayed, the exact handoff packets over real
-UDP, queue editing and player restart, the generation-time text.
+The GUI's two lanes have their own offline checks (34, from the module root):
+`.\venv\Scripts\python.exe tests\gui_checks.py` - both lanes sending side by side; the
+mute on each lane (the real Conductor send path over real UDP, and the real player):
+one held present=0 frame, then silence, Resume, the held frame on stop; a generation in
+flight across Stop playback lands in the cache unplayed; queue editing and player
+restart; the generation-time text.
 
 ### 9.14 Known limits
 
@@ -1051,7 +1056,8 @@ Generated-motion lane:
   idle loop; a stage box.
 - **The GUI's Prompt tab, for real:** run with the real Spark and Unreal on 2026-10-13
   (fresh and cached clips, queue, library, loop, stay in place). Still open, with the
-  camera: the lane switch, and what Manny and the MetaHuman do on the present=0 handoff.
+  camera: both lanes at once, Stop/Resume sending, and what Manny and the MetaHuman do
+  on a held present=0 frame.
 - **Chaining** (`first_frame`, reserved in the request schema): a full-body keyframe
   constraint on frame 0 so consecutive clips continue without a cut.
 - **Later phases:** ARDY-Core streaming (prompt changes mid-motion), a mixer with the

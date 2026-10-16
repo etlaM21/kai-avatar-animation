@@ -10,7 +10,8 @@ Two motion lanes, one seam:
   Kimodo on the DGX Spark → NPZ clip → cache + retarget on Windows → the same OSC 9001 /
   UDP 11111 encoders → Manny → MetaHuman. Verified driving the MetaHuman (`55a284d`).
 - **One GUI for both (2026-10-09):** `gui.py` (module root since 2026-10-16), a Tracking tab and a Prompt tab;
-  switching tabs switches which lane sends (see "gui.py").
+  since 2026-10-16 both lanes run and send at once, each muted from a shared status
+  report (see "gui.py").
 
 The documents, and what each one is for:
 
@@ -75,8 +76,8 @@ The GUI and its checks run from the module root too (the GUI finds the `.task` m
 
 The live lane runs **from `mirroring\`** (the `.task` models are looked up relative to the
 working directory, and `conductor.py` is not edited without Malte's approval - approved
-so far: the root translation, and on 2026-10-16 the Live Link subjects and the
-`live_link\` imports, see Open items):
+so far: the root translation, and on 2026-10-16 the Live Link subjects, the
+`live_link\` imports and the `sending` flag for the GUI's mute, see Open items):
 
 ```powershell
 ..\venv\Scripts\python.exe conductor.py --debug --camera 1
@@ -93,7 +94,7 @@ needs torch/CUDA runs on the Spark, in its own venv (`remote_kimodo_service\requ
 ```
 README.md, CLAUDE.md, TODO.md, *_FINDINGS/_Findings.md, requirements*.txt, venv\ (untracked)
 gui.py                  the one GUI, both lanes (shared, so at the root)
-tests\                  gui_checks.py (the GUI's lane switch)
+tests\                  gui_checks.py (the GUI's two lanes: side by side, mute, hold)
 live_link\              shared by both lanes: subjects.py (the Live Link subject names),
                         pose_osc.py (pose → OSC 9001), face.py (Live Link Face → UDP 11111)
 mirroring\              live lane only; flat modules that import each other by name
@@ -182,8 +183,8 @@ Manny AnimBP, IK Retargeter, `ABP_Face`) is reused untouched.
   Deliberately plain playback for now (see Procedural CLI); chaining deferred.
 - GUI front end (2026-10-09, `ae35a1d`): the Prompt tab in `gui.py` drives the
   same pieces as the CLI (one generation thread, the cache, `LoopPlayer`) - see "gui.py".
-  Run for real with the Spark and Unreal on 2026-10-13 (Prompt tab); the lane switch
-  with the camera is still open.
+  Run for real with the Spark and Unreal on 2026-10-13 (Prompt tab); both lanes at once
+  with the camera (2026-10-16) is still to be run for real.
 - ARDY streaming, the mixer with the webcam lane, and ARDY-SOMA are later
   (`procedural-animation.md` §6).
 
@@ -347,8 +348,9 @@ for both. As built:
 - `conductor.py` and the procedural script both send to 9001/11111, **each to its own
   Live Link subjects** (2026-10-16): `Kai_LiveTracking` / `Kai_ProceduralGen` (see
   "Live Link subjects per lane" under Open items). Two separate processes may run at the
-  same time; Unreal picks or mixes the subjects. Inside `gui.py` the tab switch still
-  allows one lane at a time (Step 2 lifts that).
+  same time; Unreal picks or mixes the subjects (an AnimBP subject variable, Malte).
+  Inside `gui.py` too (2026-10-16): both lanes run at once, each with Stop/Resume
+  sending in the status report.
 - Hooks added for the GUI (2026-10-09), additive, the CLI's behaviour unchanged:
   `Lane.fetch_detailed()` returns what `fetch()` only printed (timings, the NPZ's meta,
   the cache file); `fetch()` wraps it, so validate-before-cache exists once.
@@ -607,32 +609,35 @@ continuity and stage box wait for those features (deferred, see Procedural CLI).
 Current state (2026-10-16): 57 checks, all pass, over all 243 BVH clips plus the real
 fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in 6).
 
-### GUI lane switch
+### GUI: both lanes
 
 ```powershell
 .\venv\Scripts\python.exe tests\gui_checks.py      # from the module root
 ```
 
-Offline, no camera, no Unreal, no Spark, no window: the real `LaneController`,
-`LoopPlayer` and `GenerationWorker` against stand-ins that record every packet (a fake
-webcam lane, the fake Kimodo server, real UDP for the handoff packets). Exit code 1 on
-failure. It guards the one rule nothing else would notice breaking - only one lane
-sends to 9001/11111 (the rule as built; superseded by the 2026-10-16 decision that
-both lanes may send at once on their own subjects - these checks change with Step 2).
-Check 4 also asserts the handoff's subjects, `Kai_LiveTracking` / `Kai_LiveTracking_Face`:
+Offline, no camera, no Unreal, no Spark, no window: the real `Conductor` send path (a
+fake camera), the real `ProceduralLane`, `LoopPlayer` and `GenerationWorker`, against
+stand-ins and real UDP sockets that record every packet. Exit code 1 on failure. It
+guards what nothing else would notice breaking - both lanes sending side by side, and
+the mute that holds the last frame:
 
-1. **No overlap:** Tracking → Prompt → Tracking; after the new lane's first packet the
-   old one sends nothing; each stopped lane's last packet is present=0.
-2. **Refusal:** a webcam thread that will not stop blocks the switch; no player is made.
-3. **In flight:** a generation running across a switch lands in the cache, is never
-   played; the request queued behind it is never sent.
-4. **Handoff packets:** last webcam pose, 421 floats, present=0; a face packet with
-   neutral blendshapes and the held head curves.
+1. **Side by side:** the webcam lane and the player send in the same 0.2 s; stopping
+   one leaves the other sending; the player's last packet is present=0.
+2. **Webcam mute** (real Conductor, real UDP): `Kai_LiveTracking` / `_Face` while
+   sending; Stop sending → exactly one present=0 with the last pose sent, then silence,
+   the face included; Resume → present=1; camera stop → one present=0 unless already
+   holding, pose socket closed.
+3. **Procedural mute:** one present=0 with the last pose sent, then silence while the
+   clip plays on (same clip, same clock); Resume → present=1; a restarted player
+   inherits the mute; Stop playback while muted sends nothing more.
+4. **In flight:** a generation running across Stop playback lands in the cache, is
+   never played; the request queued behind it is never sent; later it is a cache hit.
 5. **Queue editing and player restart** (remove/reorder via `clear_pending`; a restart
    carries the current and queued clips in order; Stop starts a new session).
 6. **Generation-time text, stay in place.**
 
-Current state (2026-10-16): 28 checks, all pass.
+Current state (2026-10-16): 34 checks, all pass. Checks 1-3 were verified to fail
+when the held frame or the face mute is broken.
 
 Then the Unreal check, stage by stage like `tests/ue_head_probe.py`: stream a handful
 of known poses and read the MetaHuman bones back - rotations (`--measure`) **and**
@@ -678,15 +683,12 @@ camera (a turned torso under-counts the lean; open item).
 ## gui.py — Tkinter control surface for both lanes
 
 A wrapper; it reimplements no tracking, solving, retargeting or network logic. Two
-tabs, and **the tab is the lane switch**: whichever tab shows is the only lane that may
-send to 9001/11111. **2026-10-16 (Malte): this rule is lifted by decision** - both lanes
-may send at the same time, each to its own Live Link subject (see "Live Link subjects
-per lane" under Open items). The subjects are built; the GUI below still implements the
-one-sender switch until Step 2 redesigns the tabs and `LaneController`. The Tracking
-handoff goes to `Kai_LiveTracking`, the player's packets to `Kai_ProceduralGen`.
+tabs, one per lane - **views only** (2026-10-16, Malte): showing a tab starts or stops
+nothing. Both lanes run and send at the same time, each to its own Live Link subjects
+(`Kai_LiveTracking`, `Kai_ProceduralGen`); Unreal picks or mixes them.
 
-**Tracking tab** - drives an unmodified `Conductor`. `python conductor.py --debug
---camera 1` must keep behaving identically. It monkeypatches
+**Tracking tab** - drives a `Conductor` (one GUI hook: its `sending` flag).
+`python conductor.py --debug --camera 1` must keep behaving identically. It monkeypatches
 `cv2.imshow`/`waitKey`/`namedWindow` before constructing `Conductor`, runs `run()` on a
 daemon thread. Frame queue is `maxsize=1`, drop-when-full: **the GUI must never apply
 backpressure to the capture loop.** Live controls (no restart): smoothing alphas, torso
@@ -708,27 +710,36 @@ the current and queued clips). Targets are shared with Tracking › Advanced.
 response; cached = the ORIGINAL GPU time and date, which the Spark already writes into
 every NPZ's `meta_json` (`generation_s`, `created`) - no cache change was needed.
 
-**The lane switch** (`LaneController`, Tk-free, covered by `tests\gui_checks.py`):
+**The status report** (bottom of the window, both tabs): one row per lane - what it
+sends, to where - and a **Stop sending / Resume sending** button. Decided by Malte
+2026-10-16:
 
-- The old sender is stopped completely (thread joined, camera released, sockets
-  closed) **before** the new one is created. If it does not stop within 2 s the switch
-  is **refused** and the old lane stays - two senders are never risked.
-- Leaving Tracking sends a handoff: the conductor's last pose once more with present=0
-  (Conductor itself sends nothing when it stops) plus one Live Link Face packet with
-  neutral blendshapes that keeps the head where it was. Leaving Prompt: the player's
-  own present=0 on stop. Loop off: present=0 after the last clip's pass too.
-- Leaving Prompt: the clip stops; ready clips become "not played", waiting requests are
-  cancelled unsent, **a generation in flight finishes into the cache and is not
-  played** (an epoch number per playback session decides). Returning to Tracking
-  restarts the camera only if it was running when you left.
-- Reads private attributes of stopped/idle objects, read-only, each commented:
-  `conductor.pose_smoother._state`, `conductor.head_smoother._state`, the OSC client's
-  `_sock` (to close it), `LoopPlayer._thread`, `LoopPlayer._last_bones`.
+- **Mute, not stop:** the lane keeps running (camera + solve, or the player: time and
+  the queue run on); only its packets stop. Starting and stopping a lane stays with
+  Start/Stop (Tracking) and Stop playback (Prompt).
+- **Held last frame:** the frame / tick the mute takes effect, the lane's last pose
+  sent goes out once more with **present=0**, from the lane's own thread (so no
+  present=1 can overtake it), then nothing until Resume. The face channel just stops:
+  Unreal keeps the last expression. Stopping a lane leaves the same held frame (camera
+  Stop: `send_tracking_hold`; the player: `LoopPlayer.hold_last` on stop and after the
+  last clip with loop off) - once, never twice.
+- The mute survives restarts: `PipelineController.sending` and `ProceduralLane.sending`
+  are applied to every new Conductor / player.
+
+**`ProceduralLane`** (Tk-free, covered by `tests\gui_checks.py`) replaced the old
+`LaneController`: the player runs from window start to close; `restart_player`
+replaces it for new send settings (carrying the current and queued clips) or for Stop
+playback (an epoch number per playback session: a generation in flight across a Stop
+finishes into the cache and is not played; ready clips become "not played", waiting
+requests are cancelled unsent).
+
+Reads private attributes, read-only, each commented: the OSC client's `_sock` (to close
+it), `LoopPlayer._thread` (did a stop really end it).
 
 **Threads:** Tk main thread only touches widgets; conductor, 60 Hz player, one
-generation worker, the health poller, and a short-lived thread for every switch, stop
-and restart (anything that joins) report through one event queue drained via
-`root.after`. Errors are one line in the tab, never a traceback.
+generation worker, the health poller, and a short-lived thread for every stop and
+restart (anything that joins) report through one event queue drained via `root.after`.
+Errors are one line in the tab, never a traceback.
 
 ## Lessons from Dollars MONO (reverse-engineered 2026-10-11)
 
@@ -776,9 +787,9 @@ What this answers for our open items:
   whole chain, shortest-path slerp) is a field-proven shape for our planned ~0.3 s
   per-bone crossfade; use smoothstep, not linear. Their "blend toward a base animation,
   root glides to rest" is the same idea as our idle loop.
-- **present=0 handoff (GUI):** Dollars sends `present=0` only during warm-up, never
-  during movement; on loss it blends to a base pose instead. Useful context for the
-  open handoff question, not an answer to what our plugin does with present=0.
+- **present=0 hold (GUI):** Dollars sends `present=0` only during warm-up, never
+  during movement; on loss it blends to a base pose instead. Useful context for what
+  a held present=0 frame should do in Unreal, not an answer to what our plugin does.
 - Still unknown there too: knees converging (not studied), what `enhanced`/`multi` do.
 
 ## Open items
@@ -806,9 +817,11 @@ What this answers for our open items:
   `conductor.py` that used it went to `_old\`. Malte re-points the Blueprints: Manny's
   Live Link Pose → `Kai_LiveTracking`, `MH_LiveLink_Retarget-Manny`'s face node →
   `Kai_LiveTracking_Face`. Tests: procedural 5 and GUI 4 assert the literal names.
-  **Open:** compile the plugin and check in Unreal; Step 2 (both lanes at once inside
-  the GUI: tabs, `LaneController`, `gui_checks` 1-3); what a stopped lane's subject
-  does (it holds its last frame with present=0).
+  **Step 2 built 2026-10-16:** both lanes at once inside the GUI too - tabs are views,
+  a status report mutes each lane (see "gui.py"); a stopped or muted lane's subject
+  holds its last frame with present=0 (Malte). Unreal picks the subject through an
+  AnimBP variable (Malte implements it).
+  **Open:** compile the plugin and check in Unreal (`TODO.md` §10).
 
 - **Kimodo on-demand lane (Phase 1): working, now tune by eye.** Drives the MetaHuman
   end to end (2026-10-07). Real output: standard convention, FK self-check 0.00003 cm,
@@ -819,12 +832,12 @@ What this answers for our open items:
   to 33 (Malte, 2026-10-09): 2.0-2.1 s on the GB10, link 0.8-1.6 s (2026-10-13, read
   from the GUI).
   Next: the deferred playback layers.
-- **GUI lane switch: check it for real.** The Prompt tab ran with the real Spark and
-  Unreal on 2026-10-13 (fresh and cached clips, queue, library, loop, stay in place).
-  Not yet run together with the camera. Check in Unreal: a lane switch in each
-  direction with a clip playing; what Manny/the MetaHuman do on the present=0 handoff
-  (the plugin's `present` handling is not visible from here); a switch while a
-  generation is in flight.
+- **GUI with both lanes: check it for real.** The Prompt tab ran with the real Spark
+  and Unreal on 2026-10-13 (fresh and cached clips, queue, library, loop, stay in place).
+  Both lanes at once (2026-10-16) has run offline and as a window without a camera
+  only. Check in Unreal: camera and a clip at the same time, switching the AnimBP's
+  subject; Stop/Resume sending on each lane; what Manny/the MetaHuman do on a held
+  present=0 frame (the plugin's `present` handling is not visible from here).
 - **Head yaw beyond 75° on the face channel (open problem, procedural lane).** The Live
   Link Face head curves are ABSOLUTE component-space rotation, measured in Unreal as
   linear only up to 75°. Generated motion turns the whole body: measured over 243
