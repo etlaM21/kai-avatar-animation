@@ -34,7 +34,9 @@ Both reach the same character through one coherent custom Live Link pipeline: th
 meet at a single seam, a list of 60 Manny `BoneTransform`s per frame plus a head
 rotation, and everything downstream of that seam is shared. Everything below
 describes what is actually implemented, not what is planned. Run one lane at a
-time: both send to the same ports (mixing them is a later phase).
+time: both send to the same ports and, for now, the same Live Link subjects.
+(Decided 2026-10-16: both lanes may send at the same time, each to its own subject on
+the same ports; not built yet - see CLAUDE.md, "Live Link subjects per lane".)
 
 ## 2. Current pipeline (live lane)
 
@@ -174,7 +176,9 @@ Or drive both lanes from a GUI instead of the terminal (from `mirroring\`):
 One Tkinter window with two tabs, and **the tab is the lane switch**: the Tracking tab
 is the webcam lane, the Prompt tab the generated-motion lane (§9), and only the lane
 whose tab shows may send to 9001/11111. A strip along the bottom always says who is
-sending, to where. The GUI reimplements no tracking, solving, retargeting or network
+sending, to where. (2026-10-16: the one-sender rule is lifted by decision - both lanes
+will send at once, each to its own Live Link subject. Until that is built, the switch
+below is what the code does.) The GUI reimplements no tracking, solving, retargeting or network
 logic: it drives a `Conductor` through its constructor and public attributes, and the
 procedural lane through the same pieces the CLI uses. `python conductor.py --debug
 --camera 1` and `procedural_conductor` keep working exactly as before.
@@ -258,6 +262,9 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
 
 #### The lane switch
 
+As built (before the 2026-10-16 decision to let both lanes send at once on their own
+subjects):
+
 - **Tracking → Prompt:** the conductor is stopped and joined (camera released). Then one
   handoff: its last pose with present=0 (Conductor sends nothing when it stops) and a
   Live Link Face packet with neutral blendshapes that keeps the head where it was. Only
@@ -285,7 +292,7 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
 - Archived to `_old\mirroring\` on 2026-10-09 (see `_old\README.md`):
   `live_link_pose_json_protocol.py` (imported nowhere), `pose_landmarker_full.task`
   (loaded by nothing) and the stale `ue_plugin/` copy - the plugin is built from
-  `K:\KaiTracking\Plugins\MediaPipeLiveLink` (see §5); edit the C++ there.
+  `project_kaspar\modules\kai-avatar-ue-5.8\Plugins\MediaPipeLiveLink` (see §5); edit the C++ there.
 
 ## 3. Why two transport lanes instead of one
 
@@ -321,7 +328,7 @@ weren't already a given, JSON would be an equally reasonable choice.
 
 ## 5. Custom `ILiveLinkSource` plugin - what's actually built
 
-Lives at `K:\KaiTracking\Plugins\MediaPipeLiveLink` (this repo's old copy is
+Lives at `project_kaspar\modules\kai-avatar-ue-5.8\Plugins\MediaPipeLiveLink` (this repo's old copy is
 archived in `_old\mirroring\ue_plugin\` and stale - see §2). Simpler than the DollarsMoCap-derived design
 originally sketched here:
 

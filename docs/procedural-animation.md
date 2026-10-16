@@ -358,7 +358,7 @@ Three levels, cheapest first:
 | File | Change |
 |---|---|
 | `pose_solver.py`, `conductor.py`, `gui.py`, both protocol modules | **none** (read-only imports of tables, `BoneTransform` and encoders) |
-| `ue_plugin` / `K:\KaiTracking\Plugins\MediaPipeLiveLink` | none (level 2 at most needs a subject-name setting, and only if the check in 4.4 fails) |
+| `ue_plugin` / `project_kaspar\modules\kai-avatar-ue-5.8\Plugins\MediaPipeLiveLink` | none (level 2 at most needs a subject-name setting, and only if the check in 4.4 fails) |
 | Unreal assets | none — same Manny AnimBP, same retarget, same `ABP_Face` |
 | new `procedural/` package | `source_skeletons.py`, `retarget.py`, `bvh_reader.py`, `motion_player.py`, `mixer.py`, `procedural_conductor.py` |
 | new `services/` (Linux) | `kimodo_service.py`, `ardy_service.py`, `requirements-*.txt` |

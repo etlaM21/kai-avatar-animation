@@ -327,9 +327,14 @@ for both. As built:
   is fixed at 0, so a repeated prompt is a cache hit), `/t N` seconds (default 9, max 10).
 - Cache: `remote_kimodo_service/cache/`, gitignored.
 - Spark URL, timeout and cache directory are settings with defaults, not constants.
-- `conductor.py` and the procedural script both send to 9001/11111. **Run one or the
-  other**, not both (mixing is Phase 3). Inside `gui.py` the tab switch enforces this;
-  between separate processes nothing does.
+- `conductor.py` and the procedural script both send to 9001/11111. **Changed
+  2026-10-16 (Malte): both lanes may send at the same time**, each to its own Live Link
+  subject on the same ports (pose: its own OSC address on 9001; face: its own subject
+  name on 11111); Unreal picks or mixes the subjects. See "Live Link subjects per lane"
+  under Open items. **Until those addresses are built, both lanes still write the same
+  subjects** (`/mediapipe/pose` → `MediaPipePose`, `PythonConductor_Face`), so running
+  both at once still collides; the old rule (one or the other, enforced by `gui.py`'s
+  tab switch, not between separate processes) holds in the code until then.
 - Hooks added for the GUI (2026-10-09), additive, the CLI's behaviour unchanged:
   `Lane.fetch_detailed()` returns what `fetch()` only printed (timings, the NPZ's meta,
   the cache file); `fetch()` wraps it, so validate-before-cache exists once.
@@ -596,7 +601,8 @@ Offline, no camera, no Unreal, no Spark, no window: the real `LaneController`,
 `LoopPlayer` and `GenerationWorker` against stand-ins that record every packet (a fake
 webcam lane, the fake Kimodo server, real UDP for the handoff packets). Exit code 1 on
 failure. It guards the one rule nothing else would notice breaking - only one lane
-sends to 9001/11111:
+sends to 9001/11111 (the rule as built; superseded by the 2026-10-16 decision that
+both lanes may send at once on their own subjects - these checks change with it):
 
 1. **No overlap:** Tracking → Prompt → Tracking; after the new lane's first packet the
    old one sends nothing; each stopped lane's last packet is present=0.
@@ -656,7 +662,11 @@ camera (a turned torso under-counts the lean; open item).
 
 A wrapper; it reimplements no tracking, solving, retargeting or network logic. Two
 tabs, and **the tab is the lane switch**: whichever tab shows is the only lane that may
-send to 9001/11111.
+send to 9001/11111. **2026-10-16 (Malte): this rule is lifted by decision** - both lanes
+may send at the same time, each to its own Live Link subject (see "Live Link subjects
+per lane" under Open items). The code below still implements the one-sender switch
+until the subject addresses exist; what the tabs and `LaneController` become then is
+part of that design.
 
 **Tracking tab** - drives an unmodified `Conductor`. `python conductor.py --debug
 --camera 1` must keep behaving identically. It monkeypatches
@@ -757,6 +767,33 @@ What this answers for our open items:
 ## Open items
 
 ### Next up
+
+- **Live Link subjects per lane (decided 2026-10-16, Malte; not built).** Both lanes may
+  send at the same time on the same ports, each to its own subject; Unreal chooses or
+  mixes them (AnimBP subject variable, or two *Live Link Pose* nodes → *Layered blend
+  per bone*, which could take over the Phase 3 mixer). Found in the plugin
+  (`MediaPipeLiveLinkSource.cpp`): one source can push any number of subjects
+  (`CreateSubject(FName)` already takes a name), but the address `/mediapipe/pose` and
+  the subject `MediaPipePose` are hard-coded. The face needs no plugin change: Epic's
+  Live Link Face source makes one subject per name in the packet
+  (`LiveLinkFaceEncoder(name=...)`). Today, for both lanes: pose `/mediapipe/pose` →
+  `MediaPipePose` (UDP 9001), face `PythonConductor_Face` (UDP 11111).
+  **Names (Malte, 2026-10-16).** The plugin takes the subject from the OSC address,
+  `/kai/pose/<Subject>`:
+
+  | Lane | Pose OSC address (UDP 9001) | Pose subject | Face subject (UDP 11111) |
+  |---|---|---|---|
+  | Live (webcam) | `/kai/pose/Kai_LiveTracking` | `Kai_LiveTracking` | `Kai_LiveTracking_Face` |
+  | Procedural (Kimodo) | `/kai/pose/Kai_ProceduralGen` | `Kai_ProceduralGen` | `Kai_ProceduralGen_Face` |
+
+  **`/mediapipe/pose`, `MediaPipePose` and `PythonConductor_Face` are removed completely**
+  - no fallback in the plugin, no alias in Python (Malte: no orphan code; he re-points
+  the Blueprints/AnimBPs himself, including `MH_LiveLink_Retarget-Manny`'s
+  `PythonConductor_Face` node and Manny's `MediaPipePose` subject). Until this is built,
+  the rest of this file still describes the old names, because the code does.
+  Open: how a stopped lane's subject is handled (present=0 or the plugin dropping it),
+  what becomes of the GUI tab switch and `gui_checks.py`, and binding the plugin to
+  loopback instead of `FIPv4Address::Any`.
 
 - **Kimodo on-demand lane (Phase 1): working, now tune by eye.** Drives the MetaHuman
   end to end (2026-10-07). Real output: standard convention, FK self-check 0.00003 cm,
@@ -871,7 +908,7 @@ and remove what is done.
   `mediapipe_pose_osc_protocol.py` and `mediapipe_pose_capture.py` **stay**:
   `conductor.py` imports them at load (the first only for dead code), so archiving them
   needs a `conductor.py` edit. The live plugin is at
-  `K:\KaiTracking\Plugins\MediaPipeLiveLink`; edit C++ there.
+  `project_kaspar\modules\kai-avatar-ue-5.8\Plugins\MediaPipeLiveLink`; edit C++ there.
 
 ## Code standards
 
