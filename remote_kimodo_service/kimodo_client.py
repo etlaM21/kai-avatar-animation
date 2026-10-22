@@ -7,7 +7,7 @@ traceback: SparkUnavailable (try again later / play from the cache) or Generatio
 on the generation worker thread only.
 
 Over the SSH tunnel, "service down" does NOT look like "connection refused": ssh
-accepts the local connection, fails to reach 127.0.0.1:8765 on the Spark, and closes
+accepts the local connection, fails to reach 127.0.0.1:9000 on the Spark, and closes
 it. That arrives as RemoteDisconnected / ConnectionResetError. Refused means the
 tunnel itself is not running. On Windows, refused on localhost takes 2.05 s (the OS
 retries the SYN; measured), so a timeout shorter than that reports a timeout instead.
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 from .kimodo_contract import GenerationRequest
 
-DEFAULT_URL = "http://127.0.0.1:8765"
+DEFAULT_URL = "http://127.0.0.1:9000"
 DEFAULT_TIMEOUT_S = 60.0
 DEFAULT_HEALTH_TIMEOUT_S = 3.0
 START_HINT = "start the service on the Spark and the SSH tunnel, see remote_kimodo_service/README.md"

@@ -101,7 +101,7 @@ both lanes running at once (no lane switch any more; the status report mutes eac
   password; that is the working state):
 
 ```powershell
-ssh -N -L 8765:127.0.0.1:8765 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
+ssh -N -L 9000:127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
 - [ ] The GUI, in another window, from the module root:
@@ -195,10 +195,10 @@ Nothing is implemented. Pick what Claude should design (design first, then code)
 
 - [ ] **Request Llama-3-8B-Instruct access on Hugging Face** before the ARDY phase.
 - [ ] Optional: **the direct-port check** (only if you want to drop the SSH tunnel). On
-  the Spark: `python3 -m http.server 8765 --bind 100.83.6.8`, then on Windows:
+  the Spark: `python3 -m http.server 9000 --bind 100.83.6.8`, then on Windows:
 
 ```powershell
-curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:8765/
+curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:9000/
 ```
 
 ## 7. Generated-motion head and neck (from the 2026-10-13 run)
@@ -361,13 +361,17 @@ cd K:\Kaspar_Project\project_kaspar\modules\kai-avatar-animation\mirroring
 
 The pose now goes to `/kai/pose/Kai_LiveTracking` / `/kai/pose/Kai_ProceduralGen`, the
 face to `Kai_LiveTracking_Face` / `Kai_ProceduralGen_Face`. The old names are gone, so
-**the character does not move until these steps are done.** The plugin has not been
-compiled yet (no build was run from here).
+**the character does not move until these steps are done.**
 
-- [ ] **Rebuild the plugin:** close the editor, open `KaiTracking.uproject`, accept the
-  rebuild (or build `KaiTrackingEditor` in your IDE). The existing *MediaPipe Pose Live
-  Link* source on port 9001 keeps working; it now listens on `127.0.0.1` only.
-- [ ] **Re-point the Blueprints:**
+- [x] **Plugin rebuilt** (2026-10-16, `KaiTrackingEditor Win64 Development`). The first
+  build was DebugGame only, so the editor (which loads the Development DLL) kept running
+  the Sep 29 plugin: it knew only `/mediapipe/pose`, ignored the new packets, and no body
+  subject appeared. If you build from the IDE, use **Development Editor**.
+  The plugin now adds its own *MediaPipe OSC* source (port 9001, local senders only) at editor start,
+  with `Kai_LiveTracking` and `Kai_ProceduralGen` registered right away (yellow until
+  packets arrive). Do not add a second one by hand on 9001. The two `_Face` subjects come
+  from Epic's Live Link Face source and only appear once their lane sends.
+- [x] **Re-point the Blueprints** (done 2026-10-16; both lanes blend via `PoseBlend`, see CLAUDE.md):
   - `SKM_Manny_Simple_LiveLink`'s AnimBP, *Live Link Pose* → `Kai_LiveTracking`
   - `MH_LiveLink_Retarget-Manny`, the face *Live Link Pose* → `Kai_LiveTracking_Face`
 - [ ] **Live lane** (from `mirroring\`):

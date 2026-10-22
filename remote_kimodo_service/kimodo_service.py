@@ -1,6 +1,6 @@
 """Kimodo generation service. Runs on the DGX Spark, started by hand in your SSH session:
 
-    python kimodo_service.py                        # 127.0.0.1:8765, through the SSH tunnel
+    python kimodo_service.py                        # 127.0.0.1:9000, through the SSH tunnel
     python kimodo_service.py --host 100.83.6.8      # on the Tailscale IP, no tunnel needed
 
 It ends when you log out, on purpose (CLAUDE.md, "Service lifetime"). No tmux/screen/
@@ -59,7 +59,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1",
                     help="127.0.0.1 (with the SSH tunnel) or the Tailscale IP. Never 0.0.0.0.")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--model", default=contract.DEFAULT_MODEL)
     ap.add_argument("--device", default=None, help="default: cuda if available")
     ap.add_argument("--hf-home", default=os.environ.get("HF_HOME", "/opt/huggingface_cache"),

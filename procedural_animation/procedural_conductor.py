@@ -20,7 +20,7 @@ not alongside it. Clips play exactly as retargeted: no re-centring, no crossfade
 a new clip may start elsewhere, facing elsewhere (v1, see remote_kimodo_service/player.py).
 
 Settings with defaults, overridable by flag or environment: --spark-url (KIMODO_URL,
-http://127.0.0.1:8765 = through the SSH tunnel), --timeout (KIMODO_TIMEOUT, 60 s),
+http://127.0.0.1:9000 = through the SSH tunnel), --timeout (KIMODO_TIMEOUT, 60 s),
 --cache-dir (KIMODO_CACHE_DIR, remote_kimodo_service/cache).
 
 The frozen Phase 0 BVH-only version of this script is procedural_conductor_bvh.py.

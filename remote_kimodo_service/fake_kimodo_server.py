@@ -142,7 +142,7 @@ class FakeKimodo:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--delay", type=float, default=0.0, help="pretend generation takes this long (s)")
     ap.add_argument("--mode", choices=("ok", "close", "slow", "error", "garbage"), default="ok")
     args = ap.parse_args()

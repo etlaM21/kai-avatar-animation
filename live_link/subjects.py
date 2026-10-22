@@ -1,5 +1,7 @@
 """
-The Live Link subject names, one set per lane - the only place they are written down.
+The Live Link subject names, one set per lane. The MediaPipeLiveLink plugin repeats
+the two pose names (KnownSubjectNames in MediaPipeLiveLinkSource.cpp) so they show up in
+Unreal before the first packet; change both together.
 
 Each lane streams to its own subjects on the same ports, so both lanes can send at the
 same time without overwriting each other; Unreal picks or mixes the subjects (decided

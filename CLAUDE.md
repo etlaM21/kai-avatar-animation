@@ -163,7 +163,7 @@ The legacy `mp.solutions` namespace and `mediapipe.framework.formats.landmark_pb
 │ kimodo_service.py        │ ◄───────────► │ procedural_conductor (REPL / one-shot)│  UDP 9001  │ Manny  │
 │  warm model, Lock,       │  via SSH -L   │  → kimodo_client → clip_cache (disk)  │  ────────► │  → MH  │
 │  /generate  /health      │  tunnel       │  → kimodo_adapter → Retargeter        │  UDP 11111 │        │
-│  bound to 127.0.0.1:8765 │               │  → player (60 Hz) → existing encoders │  ────────► │        │
+│  bound to 127.0.0.1:9000 │               │  → player (60 Hz) → existing encoders │  ────────► │        │
 └──────────────────────────┘               └───────────────────────────────────────┘            └────────┘
 ```
 
@@ -249,7 +249,7 @@ attempts (`procedural-animation.md` §3) or from the network measurements.
 | SSH auth | Password for Malte. Claude has a key, `~\.ssh\id_ed25519_spark` (installed 2026-10-07): `ssh -i ~/.ssh/id_ed25519_spark -o BatchMode=yes -o IdentitiesOnly=yes etlam@100.83.6.8`. **Read-only inspection only** - Malte installs packages and starts the service himself. Revoke by deleting the `claude-readonly@malte-laptop` line in `~/.ssh/authorized_keys` |
 | Hostname | `kaspar` (Tailscale name still `spark-001`). Shared machine: user `philip` is also logged in, so the GPU may be busy with someone else's job |
 | Hardware | NVIDIA GB10, driver 580.178.04, 121 GB unified memory (nvidia-smi shows no per-process VRAM), Ubuntu 24.04.5, aarch64 |
-| Service port | `8765` (setting, not hard-coded); free as of 2026-10-07 |
+| Service port | `9000` (setting, not hard-coded); free as of 2026-10-07 |
 | Python env | **Target: `remote_kimodo_service/venv`**, its own venv, recipe in `remote_kimodo_service/requirements.txt` (torch first, then the scenepic wheel, then `~/kimodo-src`, then the pinned file). **Not created yet** - Malte creates it. Until then: the old `~/project_kaspar/modules/kai-avatar-animation/pipeline-network-osc/venv` (Python 3.12.3, kimodo 1.0.0, torch 2.13.0 CUDA 13.0, transformers 5.1.0, fastapi 0.141.1, uvicorn 0.52.1, pydantic 2.13.4, numpy 2.5.1; read 2026-10-09). It is untracked, so it stayed at that path when the folder moved to `_old/`; the root `.gitignore` ignores it. (`~/ardy/ardy` is the ARDY venv, torch cu132; `~/ComfyUI/venv` unrelated) |
 | Kimodo checkout | `~/kimodo-src` at `1aece8c` (2026-07-13), **locally patched** for aarch64 (MotionCorrection: `sse2neon.h`, `SIMD.h`, `CMakeLists.txt`); installed with `pip install --no-build-isolation ~/kimodo-src`. The plain git URL does not build here. Its dependency **scenepic** has no aarch64 wheel on PyPI and its sdist lacks the npm-built `dist/scenepic.min.js` (CMake fails): install `~/wheels/scenepic-1.1.2-cp312-cp312-linux_aarch64.whl` first (built 2026-08-04 from `~/scenepic` after `npm install && npm run build`) |
 | Repo on the Spark | `~/project_kaspar/modules/kai-avatar-animation`. New code arrives by `git pull` (Malte); on 2026-10-09 it was at `9e47bd2`, behind `55a284d` and everything after. Start the service: `cd remote_kimodo_service && venv/bin/python kimodo_service.py` (until that venv exists: `../pipeline-network-osc/venv/bin/python kimodo_service.py`) |
@@ -259,12 +259,12 @@ attempts (`procedural-animation.md` §3) or from the network measurements.
 **Default transport: SSH port forward.**
 
 ```powershell
-ssh -N -L 8765:127.0.0.1:8765 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
+ssh -N -L 9000:127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
-The Windows client talks to `http://127.0.0.1:8765`; the Spark service stays bound to
+The Windows client talks to `http://127.0.0.1:9000`; the Spark service stays bound to
 `127.0.0.1`. The base URL is a setting. If the direct check below passes, switching
-to `http://100.83.6.8:8765` needs no code change. In use since 2026-10-07; after the
+to `http://100.83.6.8:9000` needs no code change. In use since 2026-10-07; after the
 password it prints nothing (`-N`), which is the working state.
 
 **Service lifetime: tied to the login session, on purpose.** Malte starts the service
@@ -277,12 +277,12 @@ the tunnel"), fall back to the cache, and never crash the player.
 **Health and checks:**
 
 ```powershell
-curl.exe -s http://127.0.0.1:8765/health          # through the tunnel
+curl.exe -s http://127.0.0.1:9000/health          # through the tunnel
 tailscale ping --c 5 100.83.6.8                    # "via DERP(fra)" = relayed
 tailscale netcheck
 # Direct-port check (only if you want to skip the tunnel). On the Spark:
-#   python3 -m http.server 8765 --bind 100.83.6.8
-curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:8765/
+#   python3 -m http.server 9000 --bind 100.83.6.8
+curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:9000/
 ```
 
 Re-run `netcheck` whenever the Spark or the laptop changes network. If `tailscale
@@ -799,8 +799,9 @@ What this answers for our open items:
 - **Live Link subjects per lane (decided and built 2026-10-16, Malte; Unreal check
   open).** Both lanes send on the same ports, each to its own subjects; Unreal chooses
   or mixes them (AnimBP subject variable, or two *Live Link Pose* nodes → *Layered blend
-  per bone*, which could take over the Phase 3 mixer). The names live in one place,
-  `live_link\subjects.py`; both encoders take the subject as a required
+  per bone*, which could take over the Phase 3 mixer). The names live in
+  `live_link\subjects.py` (the plugin repeats the two pose names to pre-register them);
+  both encoders take the subject as a required
   argument (no default, so a sender cannot land on another lane's subject):
 
   | Lane | Pose OSC address (UDP 9001) | Pose subject | Face subject (UDP 11111) |
@@ -809,8 +810,15 @@ What this answers for our open items:
   | Procedural (Kimodo) | `/kai/pose/Kai_ProceduralGen` | `Kai_ProceduralGen` | `Kai_ProceduralGen_Face` |
 
   Plugin (`MediaPipeLiveLinkSource.cpp`): accepts only `/kai/pose/<Subject>` (no `/` in
-  the name), registers each subject on its first packet, one source for all; binds to
-  `127.0.0.1` (was `FIPv4Address::Any`). The face needs no plugin change: Epic's Live
+  the name), one source for all; binds to all interfaces but drops every packet whose
+  sender is not loopback (binding to `127.0.0.1` does not work: Epic's OSC receiver swaps
+  a loopback bind address for the LAN IP, which then never sees 127.0.0.1 traffic). The
+  module adds that source itself at engine start (Live Link keeps no sources between
+  sessions) and the source registers `Kai_LiveTracking` / `Kai_ProceduralGen` at once, so
+  they are pickable before any packet; other `/kai/pose/<Name>` subjects appear on their
+  first packet. **Build the editor in Development** - a DebugGame-only build (2026-10-16)
+  left the editor on the old DLL, and no body subject appeared. The face needs no
+  plugin change: Epic's Live
   Link Face source makes one subject per name in the packet. **`/mediapipe/pose`,
   `MediaPipePose` and `PythonConductor_Face` are removed completely** - no fallback, no
   alias (Malte: no orphan code); `mediapipe_pose_osc_protocol.py` and the dead code in
@@ -819,9 +827,18 @@ What this answers for our open items:
   `Kai_LiveTracking_Face`. Tests: procedural 5 and GUI 4 assert the literal names.
   **Step 2 built 2026-10-16:** both lanes at once inside the GUI too - tabs are views,
   a status report mutes each lane (see "gui.py"); a stopped or muted lane's subject
-  holds its last frame with present=0 (Malte). Unreal picks the subject through an
-  AnimBP variable (Malte implements it).
-  **Open:** compile the plugin and check in Unreal (`TODO.md` §10).
+  holds its last frame with present=0 (Malte).
+  **Unreal blend, working 2026-10-16 (Malte):** two *Live Link Pose* nodes (one per
+  subject) into a *Blend*, Alpha = a `PoseBlend` float (Instance Editable) on the
+  character. The MetaHuman retargets from its **own** `MannySource` component
+  (*Retarget Pose From Mesh*, Parent Skeletal Mesh Component), not from the ThirdPerson
+  Manny, so `PoseBlend` must live on `BP_NewMetaHumanCharacter` too. That Blueprint is
+  an **Actor, not a Pawn**: *Try Get Pawn Owner* returns None there and offers no cast to
+  it - read it with *Get Owning Actor* → *Cast To BP_NewMetaHumanCharacter* (the shared
+  Manny AnimBP chains this after the cast to `BP_ThirdPersonCharacter`). The head comes
+  from the face subject, so `MH_LiveLink_Retarget-Manny` blends the two `_Face`
+  subjects with the same `PoseBlend`. A subject pin bound to a variable switches at
+  runtime; compiling an AnimBP during Play only took effect after restarting Play.
 
 - **Kimodo on-demand lane (Phase 1): working, now tune by eye.** Drives the MetaHuman
   end to end (2026-10-07). Real output: standard convention, FK self-check 0.00003 cm,
