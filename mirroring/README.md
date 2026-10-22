@@ -577,7 +577,7 @@ explanation.
  DGX Spark "kaspar" (GB10, aarch64)          Windows laptop (root venv, no torch)                          Unreal 5.8
 ┌─────────────────────────────────┐        ┌───────────────────────────────────────────────────────┐     ┌──────────────┐
 │ kimodo_service.py  (FastAPI)    │        │ procedural_conductor.py                               │     │ MediaPipe-   │
-│  127.0.0.1:8765                 │  SSH   │  main thread: REPL  ─┐                                │     │ LiveLink     │
+│  127.0.0.1:9000                 │  SSH   │  main thread: REPL  ─┐                                │     │ LiveLink     │
 │  Kimodo-SOMA-RP-v1.1, warm      │ tunnel │                      ▼ prompt queue                   │ OSC │ plugin       │
 │  asyncio.Lock: one at a time    │◄──────►│  "generation" thread:                                 │9001 │  → Manny     │
 │  POST /generate → NPZ bytes     │ HTTP   │   clip_cache ─hit─┐                                   │────►│  → IK Retarg.│
@@ -628,13 +628,13 @@ stayed at that path when the old pipeline moved to `_old/`).
 **On the laptop, the tunnel** (a second PowerShell window, left open):
 
 ```powershell
-ssh -N -L 8765:127.0.0.1:8765 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
+ssh -N -L :127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
 The service listens only on the Spark's own loopback, so nothing on the Spark's
-network can reach it. `-L` makes that port appear on the laptop as `127.0.0.1:8765`,
+network can reach it. `-L` makes that port appear on the laptop as `127.0.0.1:9000`,
 carried inside the SSH connection. After the password it prints nothing; that is the
-working state. `curl.exe -s http://127.0.0.1:8765/health` checks the whole chain.
+working state. `curl.exe -s http://127.0.0.1:9000/health` checks the whole chain.
 
 **On the laptop, play** - either in the GUI (`.\venv\Scripts\python.exe gui.py` from
 the module root, Prompt tab; it stops the webcam lane itself), or from the command line
@@ -656,7 +656,7 @@ the module root, Prompt tab; it stops the webcam lane itself), or from the comma
 | `--seconds` | 9 | clip length, max 10 (Kimodo's limit per prompt) |
 | `--steps` | 33 | denoising steps (100 until 2026-10-09; the Spark's default follows) |
 | `--seed` | 0 | an integer or `random` |
-| `--spark-url` | `http://127.0.0.1:8765` (env `KIMODO_URL`) | the tunnel's end |
+| `--spark-url` | `http://127.0.0.1:9000` (env `KIMODO_URL`) | the tunnel's end |
 | `--timeout` | 60 s (env `KIMODO_TIMEOUT`) | per request |
 | `--cache-dir` | `remote_kimodo_service\cache` (env `KIMODO_CACHE_DIR`) | gitignored |
 | `--loop` | off | one-shot / offline: loop until `Ctrl+C` (the REPL always loops) |

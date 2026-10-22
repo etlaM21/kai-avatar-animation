@@ -20,7 +20,7 @@ short operator's guide; every stage is explained in detail in
 ┌──────────────────────┐  HTTP / NPZ  ┌────────────────────────────────────────────┐  UDP 9001  ┌────────┐
 │ kimodo_service.py    │ ◄──────────► │ procedural_conductor (REPL / --prompt)     │  ────────► │ Manny  │
 │  warm model, lock    │  SSH tunnel  │  → kimodo_client → clip_cache (disk)       │  UDP 11111 │  → MH  │
-│  127.0.0.1:8765      │              │  → kimodo_adapter → Retargeter → player    │  ────────► │        │
+│  127.0.0.1:9000      │              │  → kimodo_adapter → Retargeter → player    │  ────────► │        │
 └──────────────────────┘              └────────────────────────────────────────────┘            └────────┘
 ```
 
@@ -49,7 +49,7 @@ the recipe to create it once (CUDA torch first, then the prebuilt scenepic wheel
 
 ```bash
 cd ~/project_kaspar/modules/kai-avatar-animation/remote_kimodo_service
-venv/bin/python kimodo_service.py      # 127.0.0.1:8765; wait for "Model loaded"
+venv/bin/python kimodo_service.py      # 127.0.0.1:9000; wait for "Model loaded"
 ```
 
 Until that venv exists, the old OSC service's venv works the same (it already has
@@ -64,22 +64,22 @@ does not answer. Timings go to `timing_log.txt` next to the script.
 
 The service only listens on the Spark's own `127.0.0.1`, so nothing on the Spark's
 network can reach it. The SSH tunnel is how the laptop gets in anyway: it rides on the
-SSH login you already have, and makes the Spark's port 8765 appear on the laptop as
-`127.0.0.1:8765`. Open a second PowerShell window and leave it running:
+SSH login you already have, and makes the Spark's port  appear on the laptop as
+`127.0.0.1:9000`. Open a second PowerShell window and leave it running:
 
 ```powershell
-ssh -N -L 8765:127.0.0.1:8765 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
+ssh -N -L :127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
 After the password it prints nothing: that is the working state (`-N` = forward only,
 no shell). Leave the window open; if it drops, run it again. Check the whole chain:
 
 ```powershell
-curl.exe -s http://127.0.0.1:8765/health
+curl.exe -s http://127.0.0.1:9000/health
 ```
 
 (Without the tunnel: start the service with `--host 100.83.6.8` and pass
-`--spark-url http://100.83.6.8:8765` to the conductor. That only works if the Spark's
+`--spark-url http://100.83.6.8:9000` to the conductor. That only works if the Spark's
 tailnet allows that port; the tunnel always works where SSH works.)
 
 ## 3. Play
@@ -123,7 +123,7 @@ come later.
 
 | Message | Meaning |
 |---|---|
-| `connection refused at http://127.0.0.1:8765` | the tunnel is not running |
+| `connection refused at http://127.0.0.1:` | the tunnel is not running |
 | `accepted and closed the connection` | tunnel up, service not running (or still loading the model) |
 | `no answer ... within 60 s` | the Spark is busy or the link stalled; a retry of the same prompt is served from the service's memory if the generation finished meanwhile |
 | `rotations don't reproduce posed_joints` | the NPZ does not mean what the retarget assumes (Kimodo version change?) - the clip is refused, never cached |

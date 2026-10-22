@@ -6,8 +6,8 @@ into `procedural_conductor` / `conductor.py` / the GUI / Unreal. Written
 colleague's home.
 
 > **Status, 2026-10-07: built and working — option A over transport E.** The Spark runs
-> `remote_kimodo_service/kimodo_service.py` bound to `127.0.0.1:8765`; the laptop
-> reaches it through `ssh -N -L 8765:127.0.0.1:8765 ...`; clips come back as NPZ, are
+> `remote_kimodo_service/kimodo_service.py` bound to `127.0.0.1:9000`; the laptop
+> reaches it through `ssh -N -L :127.0.0.1:9000 ...`; clips come back as NPZ, are
 > cached and played locally at 60 Hz. Full walkthrough: `mirroring/README.md` §9.
 >
 > What changed since this analysis:
@@ -65,7 +65,7 @@ What this means:
   the wrong failure for animation.
 - **The Spark is shared from another account.** That account's tailnet
   controls which ports you can reach. SSH works. Whether an arbitrary port like
-  `:8765` works still has to be tested (§5).
+  `:9000` works still has to be tested (§5).
 - **The move may help.** At the colleague's home, residential NAT may allow a
   direct connection: lower latency, no relay limits. Or it may not; the laptop's
   hard NAT alone can prevent it. **Design for the relay; treat direct as a bonus.**
@@ -146,8 +146,8 @@ For **ARDY** (Phase 2), which produces frames continuously.
 
 ### E. SSH port forward over Tailscale SSH (a transport for A or D, not a protocol)
 
-`ssh -N -L 8765:127.0.0.1:8765 <user>@100.83.6.8` makes the Spark's service appear
-at `http://127.0.0.1:8765` on the laptop.
+`ssh -N -L 9000:127.0.0.1:9000 <user>@100.83.6.8` makes the Spark's service appear
+at `http://127.0.0.1:9000` on the laptop.
 
 | Pros | Cons |
 |---|---|
@@ -200,13 +200,13 @@ How it fits the existing tools:
 
 ```powershell
 # 1. Does the other account's tailnet let you reach a plain port on the Spark?
-#    On the Spark:  python3 -m http.server 8765 --bind 100.83.6.8
-curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:8765/
+#    On the Spark:  python3 -m http.server  --bind 100.83.6.8
+curl.exe -s -o NUL -w "%{http_code} %{time_total}s\n" http://100.83.6.8:9000/
 #    200 = option A works directly. Timeout = use the SSH forward (option E).
 
 # 2. Transfer speed through the relay, with a clip-sized file.
 #    On the Spark:  head -c 800000 /dev/urandom > /tmp/clip.bin   (in the served folder)
-curl.exe -s -o NUL -w "%{size_download} bytes in %{time_total}s\n" http://100.83.6.8:8765/clip.bin
+curl.exe -s -o NUL -w "%{size_download} bytes in %{time_total}s\n" http://100.83.6.8:9000/clip.bin
 
 # 3. Path check. Repeat after the Spark moves.
 tailscale ping --c 5 100.83.6.8      # "via DERP(fra)" = relayed; "via <ip>:<port>" = direct
