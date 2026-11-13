@@ -64,11 +64,11 @@ does not answer. Timings go to `timing_log.txt` next to the script.
 
 The service only listens on the Spark's own `127.0.0.1`, so nothing on the Spark's
 network can reach it. The SSH tunnel is how the laptop gets in anyway: it rides on the
-SSH login you already have, and makes the Spark's port  appear on the laptop as
+SSH login you already have, and makes the Spark's port 9000 appear on the laptop as
 `127.0.0.1:9000`. Open a second PowerShell window and leave it running:
 
 ```powershell
-ssh -N -L :127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
+ssh -N -L 9000:127.0.0.1:9000 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 etlam@100.83.6.8
 ```
 
 After the password it prints nothing: that is the working state (`-N` = forward only,
