@@ -427,3 +427,37 @@ only (`tests\gui_checks.py` check 7, and as a window with a fake Spark and dry r
     once without the Spark.
   - Judge the hard cuts between blocks in Unreal: input for the transitions step
     (re-centring, heading alignment, crossfade).
+
+## 12. Seamless motion queue (2026-12-14)
+
+Plan in `docs\seamless-motion-queue.md`. Milestone 2 (the Spark side) is written and
+passes the offline checks (`procedural_checks.py` 8); it has not run with Kimodo yet.
+New: `remote_kimodo_service/kimodo_chaining.py`, `seam_metrics.py`, `tools/chain_offline.py`;
+changed: `kimodo_service.py`, `kimodo_contract.py` (v2), `kimodo_client.py`,
+`fake_kimodo_server.py`. Plain requests keep their cache keys, so the cache stays valid.
+
+- [ ] **Commit** these (Claude did not commit), push, then on the Spark, in your SSH session:
+
+```bash
+cd ~/project_kaspar/modules/kai-avatar-animation && git pull
+cd remote_kimodo_service
+# stop the service first if it runs (Ctrl+C): the tool loads its own copy of the model
+venv/bin/python tools/chain_offline.py --loop --self-loop
+#   (no venv yet: ../pipeline-network-osc/venv/bin/python tools/chain_offline.py --loop --self-loop)
+```
+
+  It prints each segment's history / closing error (should be ~0 cm) and a seam table for
+  the chained run vs the independent baseline; everything also lands in
+  `chain_out/<date-time>/report.txt`. Paste the report to Claude. If it stops with a
+  traceback in `kimodo_chaining.py`, paste that: two Kimodo details (the heading tensor's
+  shape, the text-encoder timing wrapper) could only be read from the source, not run.
+- [ ] Optional, to see it: copy `chain_out/<date-time>/chained.npz` and `baseline.npz` to the
+  laptop and play each in Unreal (GUI closed: same ports):
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --clip chained.npz --loop
+```
+
+- [ ] If you start the service from the Docker files (`kimodo_service-1.py`), say so: only
+  `kimodo_service.py` has the change.
+- [ ] Then restart the service as usual (`venv/bin/python kimodo_service.py`).

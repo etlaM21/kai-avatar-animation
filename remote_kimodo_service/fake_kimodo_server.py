@@ -90,8 +90,9 @@ class FakeKimodo:
                 if fake.mode == "error":
                     self._json(500, {"detail": "generation failed: RuntimeError: CUDA out of memory"})
                     return
-                if body.get("first_frame") is not None:
-                    self._json(501, {"detail": "first_frame (chaining) is reserved and not implemented in v1"})
+                if body.get("history") or body.get("closing"):
+                    # Chaining stand-in comes with the mock generator (milestone 3).
+                    self._json(501, {"detail": "the fake server does not chain (history/closing)"})
                     return
                 if fake.mode == "garbage":
                     data = b"PK\x03\x04 this is not an npz"

@@ -37,6 +37,12 @@ Remote Kimodo lane (CLAUDE.md, procedural tests 6-7), no Spark needed:
    the NPZ and via the BVH; exactly the documented keys/shapes/dtypes, in metres; and
    transposed rotations, cm instead of m, a different joint order, NaN, a missing key
    and truncated bytes are all refused.
+8. Chaining, contract v2 (docs/seamless-motion-queue.md), no Kimodo: a plain request keeps
+   its v1 cache key; windows change the key by content only; windows survive the wire
+   bit-exactly and malformed ones are refused; the 299-frame limit; v1 clips load but
+   cannot be continued. kimodo_chaining.generate_segment with a stub backend: the history
+   is moved to the origin and back, the closing window lands on the last frames, the
+   overlap is dropped. seam_metrics: a continuous cut is not flagged, a 30 cm jump is.
 
 Ground truth is deliberately independent of retarget.py: Manny positions come
 from an Unreal-style FK written here over the streamed BoneTransforms (rotators
@@ -79,6 +85,7 @@ from remote_kimodo_service.kimodo_adapter import retarget as retarget_npz  # noq
 from remote_kimodo_service.kimodo_client import GenerationFailed, KimodoClient, SparkUnavailable  # noqa: E402
 from remote_kimodo_service.kimodo_contract import ContractError, GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
+from remote_kimodo_service import kimodo_chaining, seam_metrics  # noqa: E402
 
 CLIP_DIRS = [MODULE_ROOT / "assets" / "kimodo" / "clips" / "editor-gen",
              MODULE_ROOT / "assets" / "kimodo" / "clips" / "kimodo-gen"]
@@ -737,6 +744,130 @@ def _raises(fn) -> bool:
         return True
 
 
+# ---------------------------------------------------------------------------
+# 8. Chaining: contract v2, generate_segment, seam metrics
+# ---------------------------------------------------------------------------
+
+class _StubBackend:
+    """Stands in for KimodoBackend: 'generates' frames taken from a real clip and, like
+    Kimodo's post-processing, makes the constrained frames equal their windows exactly.
+    Records what it was given, in the coordinates it was given."""
+
+    def __init__(self, source: contract.KimodoClip) -> None:
+        self.source = source
+        self.fps = source.fps
+        self.pins: list[tuple[list[int], contract.MotionWindow]] = []
+        self.heading = None
+
+    def window_constraints(self, window, frame_indices, with_heading):
+        self.pins.append((list(frame_indices), window))
+        return [("pin", len(self.pins) - 1)], (0.25 if with_heading else None)
+
+    def generate(self, prompt, num_frames, steps, constraints, heading):
+        self.heading = heading
+        s = self.source
+        out = {"global_rot_mats": s.global_rot_mats[:num_frames].copy(),
+               "root_positions": s.root_positions[:num_frames].copy(),
+               "posed_joints": s.posed_joints[:num_frames].copy(),
+               "smooth_root_pos": s.root_positions[:num_frames].copy(),
+               "foot_contacts": s.foot_contacts[:num_frames].copy()}
+        for frames, w in self.pins:
+            for k in ("global_rot_mats", "root_positions", "posed_joints", "smooth_root_pos"):
+                out[k][frames] = getattr(w, k)
+        return out
+
+
+def check_chaining(paths: list[Path], rep: Report) -> None:
+    print("\n8. Chaining (contract v2)")
+    long = next(p for p in paths if read_bvh(p).num_frames >= 270)
+    src = clip_from_bvh(read_bvh(long), {"prompt": long.stem})
+    src.smooth_root_pos = src.root_positions.copy()     # a stand-in for Kimodo's smoothed root
+    src.foot_contacts = np.zeros((src.num_frames, 6))
+
+    # A plain request keeps its v1 key: the canonical JSON, written out here independently.
+    req = GenerationRequest.build("A person waves", 7, seconds=4, steps=33)
+    import hashlib, json as _json
+    v1 = hashlib.sha256(_json.dumps({"v": 1, "model": req.model, "prompt": req.prompt, "seed": 7,
+                                     "num_frames": 120, "steps": 33}, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+    rep.check(req.cache_key() == v1, "a plain request keeps its v1 cache key (cached clips stay hits)")
+
+    h1 = contract.MotionWindow.tail(src, 8)
+    h1b = contract.MotionWindow.from_b64(h1.to_b64())
+    h2 = contract.MotionWindow.from_clip(src, 100, 8)
+    k1, k1b, k2 = (req.chained(h).cache_key() for h in (h1, h1b, h2))
+    kc = req.chained(h1, h1).cache_key()
+    rep.check(k1 == k1b and len({v1, k1, k2, kc}) == 4,
+              "the key follows the windows' content: same window (also after the wire) = same key; "
+              "another window, a closing window or none = another key")
+    exact = all(np.array_equal(getattr(h1, k), getattr(h1b, k)) for k in contract.MotionWindow._KEYS)
+    rep.check(exact and h1.digest() == h1b.digest(), "a window survives base64 + NPZ bit-exactly")
+    wire = req.chained(h1).to_wire()
+    meta = req.chained(h1).to_json()
+    rep.check("history" in wire and "history" not in meta and meta.get("history_frames") == 8,
+              "to_wire() carries the window, to_json() (meta, saved sequences) only its length and digest")
+
+    bad = {
+        "not base64": lambda: contract.MotionWindow.from_b64("%%%"),
+        "not an NPZ": lambda: contract.MotionWindow.from_b64("aGVsbG8="),
+        "11 frames": lambda: contract.MotionWindow.from_clip(src, 0, 11),
+        "NaN": lambda: contract.MotionWindow(h1.global_rot_mats, h1.root_positions * np.nan,
+                                             h1.smooth_root_pos, h1.posed_joints),
+        "v1 clip continued": lambda: contract.MotionWindow.tail(contract.unpack(REAL_FIXTURE.read_bytes())),
+    }
+    res = {k: _raises(f) for k, f in bad.items()}
+    rep.check(all(res.values()), "refused: " + ", ".join(f"{k} {'yes' if v else 'NO'}" for k, v in res.items()))
+
+    def length_ok(n_new: int) -> bool:
+        try:
+            GenerationRequest("A person waves", 0, n_new).chained(h1).check_length()
+            return True
+        except ValueError:
+            return False
+    rep.check(length_ok(contract.MAX_TOTAL_FRAMES - 8) and not length_ok(contract.MAX_TOTAL_FRAMES - 7),
+              f"history + new frames <= {contract.MAX_TOTAL_FRAMES} (Kimodo enforces none itself)")
+
+    v2 = contract.unpack(contract.pack(src))
+    rep.check(v2.meta["contract_version"] == 2 and np.allclose(v2.smooth_root_pos, src.smooth_root_pos, atol=1e-6),
+              "v2 NPZ round trip with smooth_root_pos; v1 fixture still loads (test 7)")
+
+    # generate_segment: history from one place, closing window from another, stub model.
+    history = contract.MotionWindow.from_clip(src, 200, 8)
+    closing = contract.MotionWindow.from_clip(src, 40, 6)
+    n_new = 100
+    stub = _StubBackend(src)
+    frames, info = kimodo_chaining.generate_segment(stub, GenerationRequest("A person waves", 0, n_new)
+                                                    .chained(history, closing))
+    (hidx, hwin), (cidx, cwin) = stub.pins
+    origin = history.smooth_root_pos[0, [0, 2]]
+    rep.check(hidx == list(range(8)) and cidx == list(range(8 + n_new - 6, 8 + n_new)),
+              "history pinned on frames 0..N-1, the closing window on the last frames of N + new")
+    rep.check(np.allclose(hwin.smooth_root_pos[0, [0, 2]], 0, atol=1e-5)
+              and np.allclose(hwin.smooth_root_pos[:, 1], history.smooth_root_pos[:, 1])
+              and np.allclose(cwin.posed_joints[..., [0, 2]] + origin, closing.posed_joints[..., [0, 2]], atol=1e-5),
+              "the windows are moved so history frame 0's smoothed root XZ is the origin (heights kept), "
+              "the closing window by the same offset")
+    rep.check(frames["posed_joints"].shape[0] == n_new and info.history_error_cm < 1e-3
+              and info.closing_error_cm < 1e-3
+              and np.allclose(frames["posed_joints"][-6:], closing.posed_joints, atol=1e-5),
+              f"back in world coordinates: {n_new} new frames (overlap dropped), ending exactly on the closing "
+              f"window; history error {info.history_error_cm:.5f} cm, closing {info.closing_error_cm:.5f} cm")
+    rep.check(stub.heading == 0.25 and info.total_frames == 8 + n_new, "heading of history frame 0 is passed on")
+
+    # Seam metrics on real motion: a clip cut in two is continuous; a 30 cm offset is a pop.
+    names = src.bone_order_names
+    rh, lh = names.index("RightLeg"), names.index("LeftLeg")
+    cont = seam_metrics.seam_stats(src.posed_joints, src.root_positions, [90, 180], rh, lh)
+    jumped = src.posed_joints.copy()
+    jumped[180:, :, 0] += 0.30
+    root = src.root_positions.copy()
+    root[180:, 0] += 0.30
+    pop = seam_metrics.seam_stats(jumped, root, [180], rh, lh)
+    rep.check(not any(s.flagged for s in cont) and pop[0].flagged,
+              f"seam metrics: a continuous cut is not flagged (speed x{max(s.speed_ratio for s in cont):.2f}), "
+              f"a 30 cm jump is (max jump {pop[0].max_jump_cm:.1f} cm)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("clips", nargs="*", type=Path)
@@ -751,8 +882,9 @@ def main() -> int:
     check_player(rt, rep)
     check_client(rt, rep)
     check_contract(rt, paths, rep)
+    check_chaining(paths, rep)
     check_clips(rt, paths, rest, rep)
-    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (tests 1-7; geometry offsets are a report)")
+    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (tests 1-8; geometry offsets are a report)")
     return 1 if rep.failures else 0
 
 

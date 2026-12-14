@@ -116,7 +116,7 @@ class KimodoClient:
             raise GenerationFailed(f"/health did not return JSON ({len(body)} bytes)") from None
 
     def generate(self, request: GenerationRequest) -> GenerationResult:
-        payload = json.dumps(request.to_json()).encode("utf-8")
+        payload = json.dumps(request.to_wire()).encode("utf-8")   # v2: with its windows, if any
         req = urllib.request.Request(f"{self.base_url}/generate", data=payload, method="POST",
                                      headers={"Content-Type": "application/json"})
         t0 = time.perf_counter()

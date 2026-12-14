@@ -308,9 +308,12 @@ for the service's own venv (`remote_kimodo_service/venv`, needs the patched
 - **Keep:** FastAPI, model loaded once and kept warm, `asyncio.Lock` (a request is
   never interrupted mid-generation), shared HF cache, timing log.
 - **Delete:** all OSC streaming and all quaternion swizzling.
-- `POST /generate` — request JSON: `prompt`, `seed`, frame count / seconds, and an
-  optional `first_frame` field **in the schema but not implemented in v1** (reserved
-  for chaining). Response: the clip as `np.savez_compressed` bytes.
+- `POST /generate` — request JSON: `prompt`, `seed`, frame count / seconds, and since
+  contract v2 (2026-12-14) optional `history` / `closing` motion windows (base64 NPZ; they
+  replace the reserved `first_frame`): the clip continues the history and/or ends on the
+  closing frames, built in `kimodo_chaining.py` from single-prompt calls with constraints,
+  never `multi_prompt` (`docs\seamless-motion-queue.md`). Response: the clip as
+  `np.savez_compressed` bytes, history overlap dropped, now with `smooth_root_pos`.
 - `GET /health` — model name, loaded yes/no.
 - **Synchronous request, 60 s client timeout** for v1. Add job-ID polling only if the
   relay proves to be a problem.
@@ -612,8 +615,10 @@ continuity and stage box wait for those features (deferred, see Procedural CLI).
    Kimodo clip `tests\fixtures\kimodo_real_turn_around_2s.npz` must pass the FK
    self-check and the bone-direction truth (float32 tolerance 0.01°, measured 0.0003°).
 
-Current state (2026-10-16): 57 checks, all pass, over all 243 BVH clips plus the real
-fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in 6).
+Current state (2026-12-14): 69 checks, all pass, over all 243 BVH clips plus the real
+fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in 6) and
+check 8, chaining (contract v2 keys and windows, `generate_segment` on a stub model, seam
+metrics).
 
 ### GUI: both lanes
 

@@ -4,3 +4,4 @@ __pycache__/
 cache/
 # written by kimodo_service.py on the Spark
 timing_log.txt
+chain_out/

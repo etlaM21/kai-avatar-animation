@@ -6,9 +6,12 @@
 It ends when you log out, on purpose (CLAUDE.md, "Service lifetime"). No tmux/screen/
 nohup/systemd, no auto-restart.
 
-    POST /generate   {"prompt", "seed", "num_frames", "steps", "model", "first_frame"?}
+    POST /generate   {"prompt", "seed", "num_frames", "steps", "model", "history"?, "closing"?}
                      -> the clip as NPZ bytes (kimodo_contract.py), headers
                         X-Generation-Seconds, X-Queue-Seconds, X-Seed, X-Cache
+                     history / closing (contract v2, base64 motion windows): the clip
+                     continues the history seamlessly and/or ends on the closing frames
+                     (kimodo_chaining.py; docs/seamless-motion-queue.md)
     GET  /health     -> {"model", "loaded", "busy", ...}
 
 Rewritten from _old/pipeline-network-osc/kimodo_service_handoff_osc_v3.py (left untouched).
@@ -33,6 +36,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import kimodo_chaining as chaining  # noqa: E402
 import kimodo_contract as contract  # noqa: E402  (same file the Windows client uses)
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
@@ -52,7 +56,8 @@ class GenerateBody(BaseModel):
                             le=round(contract.MAX_SECONDS * contract.KIMODO_FPS))
     steps: int = Field(default=contract.DEFAULT_STEPS, ge=1, le=1000)
     model: str = contract.DEFAULT_MODEL
-    first_frame: list | None = None   # reserved for chaining; not implemented in v1
+    history: str | None = None        # contract v2: base64 MotionWindow the clip continues
+    closing: str | None = None        # contract v2: base64 MotionWindow the clip ends on
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -64,6 +69,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--device", default=None, help="default: cuda if available")
     ap.add_argument("--hf-home", default=os.environ.get("HF_HOME", "/opt/huggingface_cache"),
                     help="shared Hugging Face cache, so the weights are not downloaded per user")
+    # Kimodo reads these from the environment (kimodo/model/loading.py): the text encoder
+    # (LLM2Vec, the slow, memory-heavy part) on the CPU, or as a separate service.
+    ap.add_argument("--text-encoder-device", default=None, help="sets TEXT_ENCODER_DEVICE, e.g. cpu")
+    ap.add_argument("--text-encoder-url", default=None,
+                    help="sets TEXT_ENCODER_URL and TEXT_ENCODER_MODE=api (Kimodo's TextEncoderAPI)")
     args = ap.parse_args(argv)
     if args.host in FORBIDDEN_HOSTS:
         ap.error(f"refusing to bind {args.host!r}: use 127.0.0.1 or the Tailscale IP (CLAUDE.md invariant 10)")
@@ -78,6 +88,39 @@ def log_timing(**fields) -> None:
             f.write(line + "\n")
     except OSError as e:
         print(f"   (timing log not written: {e})")
+
+
+class _TimedTextEncoder:
+    """Wraps model.text_encoder on OUR instance (the kimodo package is not modified) to time
+    the text encoding apart from the denoising: __call__ encodes inside _generate, so this
+    is the only way without calling Kimodo's private API."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.seconds = 0.0
+
+    def __call__(self, *args, **kwargs):
+        t0 = time.perf_counter()
+        out = self.inner(*args, **kwargs)
+        self.seconds += time.perf_counter() - t0
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _install_text_timer(model) -> _TimedTextEncoder | None:
+    enc = getattr(model, "text_encoder", None)
+    if enc is None:
+        return None
+    timer = _TimedTextEncoder(enc)
+    try:
+        # A registered torch submodule refuses a non-Module; then there is no split timing.
+        setattr(model, "text_encoder", timer)
+    except (TypeError, AttributeError) as e:
+        print(f"   (text-encoder timing not available: {e})")
+        return None
+    return timer
 
 
 def _np(x):
@@ -99,6 +142,9 @@ class Generator:
         self.skeleton = None
         self.device = None
         self.kimodo_version = "unknown"
+        self.text_timer: _TimedTextEncoder | None = None
+        self.backend: chaining.KimodoBackend | None = None
+        self.last_meta: dict = {}
 
     def load(self) -> None:
         import torch
@@ -116,7 +162,10 @@ class Generator:
         self.model = load_model(self.model_name, device=self.device)
         self.model.eval()
         self.skeleton = self.model.output_skeleton
-        print(f"Model loaded in {time.time() - t0:.1f} s (kimodo {self.kimodo_version})")
+        self.text_timer = _install_text_timer(self.model)
+        self.backend = chaining.KimodoBackend(self.model)
+        print(f"Model loaded in {time.time() - t0:.1f} s (kimodo {self.kimodo_version}, "
+              f"{self.model.fps:g} fps)")
 
     def generate(self, req: contract.GenerationRequest) -> tuple[bytes, float]:
         import numpy as np
@@ -127,25 +176,39 @@ class Generator:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(req.seed)
 
+        if self.text_timer is not None:
+            self.text_timer.seconds = 0.0
         t0 = time.time()
-        with torch.no_grad():
-            out = self.model(prompts=[req.prompt], num_frames=req.num_frames,
-                             num_denoising_steps=req.steps,
-                             post_processing=True)   # foot-skate cleanup; stays on (invariant 11)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        extra: dict = {}
+        if req.history is not None or req.closing is not None:
+            # Chained: the history overlap is generated and dropped, a closing window kept.
+            arrays, info = chaining.generate_segment(self.backend, req)
+            extra = info.to_meta()
+        else:
+            # Plain, exactly as in contract v1 (same call, same cache key).
+            with torch.no_grad():
+                out = self.model(prompts=[req.prompt], num_frames=req.num_frames,
+                                 num_denoising_steps=req.steps,
+                                 post_processing=True)   # foot-skate cleanup; stays on (invariant 11)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            arrays = {k: _np(out[k]) for k in chaining.OUTPUT_KEYS}
         gen_s = time.time() - t0
+        if self.text_timer is not None:
+            extra["text_encoding_s"] = round(self.text_timer.seconds, 3)
 
         clip = contract.KimodoClip(
-            global_rot_mats=_np(out["global_rot_mats"]),
-            root_positions=_np(out["root_positions"]),
-            posed_joints=_np(out["posed_joints"]),
-            foot_contacts=_np(out["foot_contacts"]),
+            global_rot_mats=arrays["global_rot_mats"],
+            root_positions=arrays["root_positions"],
+            posed_joints=arrays["posed_joints"],
+            foot_contacts=arrays["foot_contacts"],
+            smooth_root_pos=arrays["smooth_root_pos"],   # v2: lets this clip be continued
             fps=float(getattr(self.model, "fps", contract.KIMODO_FPS)),
             bone_order_names=list(self.skeleton.bone_order_names),
             meta={**req.to_json(), "generation_s": round(gen_s, 3), "kimodo_version": self.kimodo_version,
-                  "created": datetime.now().isoformat(timespec="seconds")},
+                  "created": datetime.now().isoformat(timespec="seconds"), **extra},
         )
+        self.last_meta = clip.meta
         data = contract.pack(clip)
         contract.unpack(data)   # never send what the client would refuse
         return data, gen_s
@@ -173,16 +236,21 @@ def build_app(gen: Generator):
 
     @app.post("/generate")
     async def generate(body: GenerateBody):
-        if body.first_frame is not None:
-            raise HTTPException(501, "first_frame (chaining) is reserved and not implemented in v1")
         if body.model != gen.model_name:
             raise HTTPException(409, f"this service runs {gen.model_name}, request asked for {body.model}")
         seed = body.seed if body.seed is not None else random.randrange(2**31)
-        req = contract.GenerationRequest(prompt=contract.GenerationRequest.normalize_prompt(body.prompt),
-                                         seed=seed, num_frames=body.num_frames, steps=body.steps,
-                                         model=body.model)
+        try:
+            history = contract.MotionWindow.from_b64(body.history) if body.history else None
+            closing = contract.MotionWindow.from_b64(body.closing) if body.closing else None
+            req = contract.GenerationRequest(prompt=contract.GenerationRequest.normalize_prompt(body.prompt),
+                                             seed=seed, num_frames=body.num_frames, steps=body.steps,
+                                             model=body.model, history=history, closing=closing)
+            req.check_length()
+        except (contract.ContractError, ValueError) as e:
+            raise HTTPException(422, str(e)[:300]) from None
         key = req.cache_key()
-        print(f"\n[request] {req.prompt!r} seed={seed} frames={req.num_frames} steps={req.steps}")
+        print(f"\n[request] {req.prompt!r} seed={seed} frames={req.num_frames} steps={req.steps}"
+              f" history={req.history_frames} closing={req.closing.num_frames if req.closing else 0}")
 
         t_wait = time.time()
         async with state["lock"]:
@@ -191,20 +259,25 @@ def build_app(gen: Generator):
                 # The client timed out on an earlier identical request while the GPU kept
                 # going; the retry gets that result instead of a second generation.
                 results.move_to_end(key)
-                data, gen_s, cache = results[key], 0.0, "hit"
+                data, gen_s, cache, meta = results[key], 0.0, "hit", {}
             else:
                 try:
                     data, gen_s = await asyncio.to_thread(gen.generate, req)
                 except Exception as e:
                     print(f"[failure] {type(e).__name__}: {e}")
                     raise HTTPException(500, f"generation failed: {type(e).__name__}: {e}"[:300]) from None
+                meta = gen.last_meta      # read under the lock: the next request may overwrite it
                 results[key] = data
                 while len(results) > SERVER_CACHE_SIZE:
                     results.popitem(last=False)
                 cache = "miss"
 
+        # The seam errors (how exactly the clip met its windows) and the text-encoding share.
+        seam = {k: meta.get(k) for k in ("text_encoding_s", "history_error_cm", "closing_error_cm")
+                if meta.get(k) is not None}
         log_timing(prompt=repr(req.prompt)[:60], seed=seed, frames=req.num_frames, steps=req.steps,
-                   queue_s=f"{queue_s:.3f}", generation_s=f"{gen_s:.3f}", bytes=len(data), cache=cache)
+                   history=req.history_frames, queue_s=f"{queue_s:.3f}", generation_s=f"{gen_s:.3f}",
+                   bytes=len(data), cache=cache, **seam)
         return Response(content=data, media_type="application/octet-stream",
                         headers={"X-Generation-Seconds": f"{gen_s:.3f}", "X-Queue-Seconds": f"{queue_s:.3f}",
                                  "X-Seed": str(seed), "X-Cache": cache})
@@ -215,6 +288,11 @@ def build_app(gen: Generator):
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     os.environ["HF_HOME"] = args.hf_home      # before kimodo/transformers are imported
+    if args.text_encoder_device:
+        os.environ["TEXT_ENCODER_DEVICE"] = args.text_encoder_device
+    if args.text_encoder_url:
+        os.environ["TEXT_ENCODER_URL"] = args.text_encoder_url
+        os.environ["TEXT_ENCODER_MODE"] = "api"
     import uvicorn
     app = build_app(Generator(args.model, args.device))
     print(f"Kimodo service on http://{args.host}:{args.port} (Ctrl+C or logging out stops it)")
