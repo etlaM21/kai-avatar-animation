@@ -403,3 +403,27 @@ Remove-Item -Recurse -Force venv
 py -3.12 -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+## 11. Sequencer sub-tab (built 2026-12-09, branch `feat/prompt-sequencer`)
+
+Prompt tab › **Sequencer**: a timeline of prompts (CLAUDE.md, "gui.py"). Checked offline
+only (`tests\gui_checks.py` check 7, and as a window with a fake Spark and dry run).
+
+- [ ] **Commit** on the branch (Claude did not commit): `gui_sequencer.py`, `gui.py`,
+  `tests\gui_checks.py`, `CLAUDE.md`, `README.md`, `TODO.md`, `mirroring\README.md`.
+- [ ] **Run it for real** (tunnel + Spark service + Unreal in Play, as in §3), from the
+  module root:
+
+```powershell
+.env\Scripts\python.exe gui.py
+```
+
+  - Prompt › Sequencer: send three short prompts (e.g. 3 s each), **Play**: the first one
+    plays once generated, the others turn green one after another.
+  - Drag a block while it plays; drag a tile from "Generated motion" into the timeline.
+  - Auto-continue off: the block loops; **Continue** cuts. Loop sequence off: the last
+    block plays once, then the MetaHuman holds.
+  - **Save…**, close the GUI, start it again, **Load…**, **Play**: cached blocks start at
+    once without the Spark.
+  - Judge the hard cuts between blocks in Unreal: input for the transitions step
+    (re-centring, heading alignment, crossfade).

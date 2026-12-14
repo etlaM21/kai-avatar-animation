@@ -263,6 +263,40 @@ procedural lane through the same pieces the CLI uses. `python conductor.py --deb
   travelling clip loops on the spot; rotations and the head channel are untouched. With
   loop off, the player sends present=0 after the last clip instead of freezing on it.
 
+Since 2026-12-09 everything above is the Prompt tab's **Queue** sub-tab. Next to it:
+
+#### Sequencer sub-tab (`gui_sequencer.py`, 2026-12-09)
+
+A timeline of prompts, played in order on the same player (subject `Kai_ProceduralGen`),
+cache and Spark settings as the Queue.
+
+- **Timeline**, left to right with a horizontal scrollbar: one block per prompt, packed
+  end to end, as wide as its length (max 10 s), titled by the prompt, with an ID
+  `#xxxxxx` (the first 6 hex of the clip's cache key: the same clip reads the same
+  everywhere and in every session). Drag blocks to reorder; Delete removes; double-click
+  edits; right-click: play from here, edit, retry, delete. A playhead follows the block
+  on air.
+- **Play** generates the first block (or takes it from the cache) and plays it; the
+  rest is generated in the background, in timeline order, one request at a time.
+  **Continue** cuts to the next block at once. **Auto-continue** (on by default): the
+  next block follows at the end of the current pass; off, the current block loops until
+  Continue. **Loop sequence** (on by default): after the last block, the first; off, the
+  last block plays once and Unreal holds its last frame (present=0). **Stop** ends the
+  sequence the way Stop playback does. If the next block is not generated yet, the
+  current one loops until it is. A failed block is skipped.
+- **Save… / Load…**: the sequence as JSON (`assets\kimodo\sequences\` by default) - the
+  blocks' requests (prompt, seed, frames, steps, model) and the three settings, no motion
+  data: the clips come from the cache, or are generated again identically.
+- **New block**: prompt and duration; **Send to timeline** appends a block and generates
+  nothing. Advanced (collapsed): steps, seed (+ random), stay in place.
+- **Generated motion**: every clip in the cache as a tile with its ID, newest first, with
+  a filter. Drag a tile into the timeline (double-click appends it): a cache hit, no Spark.
+- **One player, the last one used wins:** Play in the Sequencer ends the Queue's session;
+  queuing a clip in the Queue ends the sequence (its block on air loops until that clip
+  takes over).
+- Plain playback, as in the Queue: hard cuts between blocks, no re-centring or crossfade
+  yet - a block may start somewhere else, facing elsewhere. Transitions are a later step.
+
 #### The status report: both lanes, each muted on its own (2026-10-16)
 
 - **Both lanes run at once.** The camera has Start/Stop (Tracking tab); the player runs
@@ -971,12 +1005,14 @@ No GPU, no Spark, no engine; 56 checks, exit code 1 on any failure. As in
 replace the Spark for offline REPL or GUI work:
 `.\venv\Scripts\python.exe -m remote_kimodo_service.fake_kimodo_server --delay 3`.
 
-The GUI's two lanes have their own offline checks (34, from the module root):
+The GUI's two lanes have their own offline checks (52, from the module root):
 `.\venv\Scripts\python.exe tests\gui_checks.py` - both lanes sending side by side; the
 mute on each lane (the real Conductor send path over real UDP, and the real player):
 one held present=0 frame, then silence, Resume, the held frame on stop; a generation in
 flight across Stop playback lands in the cache unplayed; queue editing and player
-restart; the generation-time text.
+restart; the generation-time text; the Sequencer (play order, background generation
+order, auto-continue / Continue, a next block not ready, end of sequence, the Queue
+taking over, JSON).
 
 ### 9.14 Known limits
 

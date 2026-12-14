@@ -1,0 +1,3 @@
+# The image only needs requirements.txt from this folder; the code is bind-mounted.
+*
+!requirements.txt

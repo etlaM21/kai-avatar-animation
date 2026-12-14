@@ -7,7 +7,9 @@ Two tabs, one per lane - views only, showing a tab starts or stops nothing:
                always has.
     Prompt     the procedural lane: a front end to procedural_conductor's pieces
                (Lane, parse_prompt, LoopPlayer) - a prompt goes to the Spark (or the
-               cache), is retargeted and played into Unreal.
+               cache), is retargeted and played into Unreal. Two sub-tabs, two views of
+               the one player (the last one used wins): Queue (prompts play as they
+               arrive) and Sequencer (a timeline of prompts, gui_sequencer.py, 2026-12-09).
 
 Both lanes run and send at the same time (2026-10-16): same ports (OSC 9001, Live Link
 Face 11111), each to its own Live Link subjects (live_link/subjects.py), and Unreal
@@ -93,6 +95,9 @@ from remote_kimodo_service.kimodo_client import (  # noqa: E402
 )
 from remote_kimodo_service.kimodo_contract import ContractError  # noqa: E402
 from remote_kimodo_service.player import Clip, LoopPlayer, Sender  # noqa: E402
+# The Prompt tab's Sequencer sub-tab (2026-12-09). It never imports this file back (it
+# runs as __main__); what it needs from here is handed to it - see its docstring.
+from gui_sequencer import SequencerLane, SequencerView  # noqa: E402
 
 # ---- palette --------------------------------------------------------------
 # Dark, technical, flat. Defined once here rather than scattered through the
@@ -869,6 +874,11 @@ class App:
         # Before the layout: showing a tab (which the layout does) pokes the health poller.
         self.worker = GenerationWorker(lambda: self._lane, self.procedural, self._post, lambda: self._stay_in_place)
         self.health = HealthPoller(lambda: self._lane.client, self._post)
+        # The Sequencer sub-tab: the same player, cache and Lane as the Queue; the last one
+        # used wins. default_loop gives the player back the Queue's Loop setting when the
+        # sequence lets go of it (read on the Tk thread only).
+        self.sequencer = SequencerLane(lambda: self._lane, self.procedural, self._post, hold=held_in_place,
+                                       default_loop=lambda: bool(self.loop_var.get()))
 
         self._build_layout()
         set_skeleton_overlay_enabled(self._skeleton_enabled.get())
@@ -947,6 +957,11 @@ class App:
             bordercolor=BORDER, arrowcolor=FG, relief="flat",
         )
         style.map("Vertical.TScrollbar", background=[("active", BORDER)])
+        style.configure(
+            "Horizontal.TScrollbar", background=BG_INPUT, troughcolor=BG_PANEL,
+            bordercolor=BORDER, arrowcolor=FG, relief="flat",
+        )
+        style.map("Horizontal.TScrollbar", background=[("active", BORDER)])
         style.configure("TNotebook", background=BG, bordercolor=BORDER, tabmargins=(0, 0, 0, 0))
         style.configure("TNotebook.Tab", background=BG_INPUT, foreground=FG_DIM, padding=(14, 5),
                         font=FONT_HEADER, bordercolor=BORDER)
@@ -1000,7 +1015,42 @@ class App:
         self._build_video_pane(tab)
         self._build_controls_pane(tab)
 
-        self._build_prompt_tab(self.prompt_tab)
+        self._build_prompt_subtabs(self.prompt_tab)
+
+    def _build_prompt_subtabs(self, tab: ttk.Frame) -> None:
+        """Two views of the one procedural player: Queue (prompts play as they arrive, the
+        original Prompt tab) and Sequencer (a timeline of prompts, gui_sequencer.py,
+        2026-12-09). Like the main tabs, showing one starts or stops nothing."""
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+        nb = ttk.Notebook(tab)
+        nb.grid(row=0, column=0, sticky="nsew", pady=(6, 0))
+        self.queue_tab = ttk.Frame(nb, style="TFrame")
+        self.sequencer_tab = ttk.Frame(nb, style="TFrame")
+        nb.add(self.queue_tab, text="  Queue  ")
+        nb.add(self.sequencer_tab, text="  Sequencer  ")
+        self.prompt_notebook = nb
+        self._build_prompt_tab(self.queue_tab)
+        theme = dict(bg=BG, panel=BG_PANEL, input=BG_INPUT, fg=FG, dim=FG_DIM, accent=ACCENT,
+                     accent_dim=ACCENT_DIM, warn=WARN, error=ERROR, border=BORDER, font_ui=FONT_UI,
+                     font_mono=FONT_MONO, font_mono_bold=FONT_MONO_BOLD, font_header=FONT_HEADER)
+        self.seq_view = SequencerView(self.sequencer_tab, self.sequencer, theme, collapsible=CollapsibleSection,
+                                      on_play=self._on_seq_play, on_stop=self._on_seq_stop)
+        nb.bind("<<NotebookTabChanged>>", lambda _e: self._on_prompt_subtab())
+
+    def _sequencer_shown(self) -> bool:
+        return (not self._tracking_tab_shown()
+                and self.prompt_notebook.select() == str(self.sequencer_tab))
+
+    def _on_prompt_subtab(self) -> None:
+        if self._closing or self._tracking_tab_shown():
+            return
+        if self._sequencer_shown():
+            self.seq_view.refresh(force=True)
+            self.seq_view.prompt_entry.focus_set()
+        else:
+            self.prompt_entry.focus_set()
+            self._refresh_prompt_views()
 
     def _build_video_pane(self, parent: tk.Widget) -> None:
         left = ttk.Frame(parent, style="Panel.TFrame")
@@ -1811,8 +1861,7 @@ class App:
             self.health.active.set()
             self.health.poke()
             self._refresh_library()
-            self.prompt_entry.focus_set()
-            self._refresh_prompt_views()
+            self._on_prompt_subtab()
 
     # ---- Prompt tab actions ----------------------------------------------------
 
@@ -1823,6 +1872,10 @@ class App:
         return item
 
     def _enqueue_item(self, item: Item) -> None:
+        # One procedural player, the last one used wins (Malte, 2026-12-09): a clip queued
+        # here ends a running sequence; its block on air loops until this clip takes over.
+        if self.sequencer.release():
+            self.seq_view.message("the Queue took the player over: the sequence stopped")
         self.queue_ids.append(item.id)
         self.worker.submit(item)
         self._refresh_prompt_views()
@@ -1941,6 +1994,7 @@ class App:
     def _on_stop_playback(self) -> None:
         if self._prompt_busy:
             return
+        self.sequencer.stop()      # the same player: a running sequence ends too
         self._prompt_busy = True
         self._render_status()
 
@@ -1952,6 +2006,49 @@ class App:
             self._render_status()
             self._refresh_prompt_views()
         self._in_background("stop-playback", lambda: self.procedural.restart_player(carry=False), done)
+
+    # ---- Sequencer sub-tab: the parts that touch the player's lifecycle ------------------
+
+    def _on_seq_play(self, start_index: int) -> None:
+        """Play (or Play from here): a fresh, empty player first - the Stop playback path,
+        so the Queue's session ends exactly as there (its clip leaves the held frame, a
+        generation in flight finishes into the cache) - then the sequence begins."""
+        if self._prompt_busy or not self.sequencer.blocks:
+            return
+        self.sequencer.stop()
+        self._prompt_busy = True
+        self._render_status()
+        self.seq_view.message("starting… (the Queue's playback ends: one procedural player)")
+
+        def done(err) -> None:
+            self._prompt_busy = False
+            self._retire_session()
+            if err:
+                self.seq_view.message(f"✗ {err}", error=True)
+            else:
+                self.sequencer.begin(start_index)
+                self.seq_view.message(f"playing from block {start_index + 1}; the rest is generated "
+                                      f"in the background, in timeline order")
+            self._render_status()
+            self._refresh_prompt_views()
+        self._in_background("sequence-play", lambda: self.procedural.restart_player(carry=False), done)
+
+    def _on_seq_stop(self) -> None:
+        """Stop: as Stop playback - the block on air leaves its held present=0 frame."""
+        if self._prompt_busy:
+            return
+        self.sequencer.stop()
+        self._prompt_busy = True
+        self._render_status()
+
+        def done(err) -> None:
+            self._prompt_busy = False
+            self._retire_session()
+            self.seq_view.message(f"✗ {err}" if err else "stopped; generated blocks stay generated",
+                                  error=bool(err))
+            self._render_status()
+            self._refresh_prompt_views()
+        self._in_background("sequence-stop", lambda: self.procedural.restart_player(carry=False), done)
 
     def _on_replay(self) -> None:
         old = self._selected(self.history_tree)
@@ -2002,6 +2099,7 @@ class App:
         self.library_tree.delete(*self.library_tree.get_children())
         for iid, values, tags in rows:
             self.library_tree.insert("", "end", iid=iid, values=values, tags=tags)
+        self.seq_view.set_library(self._library)
 
     def _on_prompt_apply(self) -> None:
         if self._prompt_busy:
@@ -2113,7 +2211,16 @@ class App:
             item = self.items[payload]
             item.advance(CANCELLED)
             self._to_history(payload)
+        elif kind == "seq_fetched":
+            uid, version, motion, info = payload
+            self.sequencer.on_fetched(uid, version, motion, info)
+            if info.get("source") in ("spark", "server cache"):
+                self._refresh_library()
+        elif kind == "seq_failed":
+            self.sequencer.on_failed(*payload)
         elif kind == "started":
+            if self.sequencer.on_started(*payload):
+                return          # a Sequencer block went on air, not a Queue item
             motion_id, t_start, speed = payload
             item = next((it for it in self.items.values() if it.motion is not None and id(it.motion) == motion_id),
                         None)
@@ -2152,6 +2259,7 @@ class App:
             text = f"Spark not reachable ({url}): {str(info)[:140]}"
         self.spark_dot.itemconfigure(self._spark_oval, fill=colour)
         self.spark_lbl.configure(text=text)
+        self.seq_view.set_spark(colour, text)
 
     def _check_end_of_clip(self) -> None:
         """Loop off: after the last clip's pass, LoopPlayer stops sending, leaving the
@@ -2195,6 +2303,8 @@ class App:
         sync_tree(self.queue_tree, rows)
         sync_tree(self.history_tree, [self._item_row(self.items[i], now, None) for i in self.history_ids])
         self._render_now_playing()
+        if self._sequencer_shown():
+            self.seq_view.refresh()
 
     def _render_now_playing(self) -> None:
         item = self.items.get(self.playing_id) if self.playing_id is not None else None
@@ -2202,9 +2312,13 @@ class App:
         if item is None or player is None:
             self.np_card.configure(highlightbackground=BORDER)
             self.np_badge.configure(text="■ NOTHING PLAYING", bg=BG_INPUT, fg=FG_DIM)
-            self.np_title.configure(text="Type a prompt above, or queue a clip from the Library."
-                                    if player is not None else "The procedural player is not running.",
-                                    fg=FG_DIM)
+            if player is None:
+                title = "The procedural player is not running."
+            elif self.sequencer.active:
+                title = "The Sequencer has the player (Prompt › Sequencer). A clip queued here takes over."
+            else:
+                title = "Type a prompt above, or queue a clip from the Library."
+            self.np_title.configure(text=title, fg=FG_DIM)
             self.np_details.configure(text="")
             self.np_pass.configure(text="")
             self.np_progress.configure(value=0)
@@ -2278,6 +2392,7 @@ class App:
         self._closing = True
         self.root.title("Mocap Conductor - stopping…")
         def shutdown() -> None:
+            self.sequencer.close()
             self.procedural.shutdown()
             self.controller.stop()
         self._in_background("shutdown", shutdown, lambda _r: self.root.destroy())
@@ -2312,6 +2427,10 @@ class App:
         self._poll_tracking()
         self._drain_events()
         self._check_end_of_clip()
+        if self.sequencer.tick():
+            self.seq_view.message("the sequence ended: Unreal holds the last frame (present=0)")
+        if self._sequencer_shown():
+            self.seq_view.update_playhead()
         self._tick += 1
         if self._tick % self.PROMPT_REFRESH_EVERY == 0:
             self._render_status()

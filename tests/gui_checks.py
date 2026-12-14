@@ -25,11 +25,19 @@ GenerationWorker, against stand-ins and real UDP sockets that record every packe
 5. Queue editing (LoopPlayer.clear_pending via ProceduralLane.rearrange) and a player
    restart that carries the current and queued clips across, in order.
 6. Generation-time text, stay in place.
+7. The Prompt tab's Sequencer (gui_sequencer.SequencerLane, 2026-12-09) on the real player
+   and a fake Spark: Send generates nothing; Play plays the first block and generates the
+   rest in timeline order; auto-continue with loop sequence; a reorder while playing;
+   manual mode loops until Continue, which cuts at once; a next block not ready yet - the
+   current one loops, never a gap; a failed block is skipped; the end of a sequence that
+   does not loop holds once; nothing is requested outside a session; the Queue taking the
+   player over; JSON save/load (and refusals); a block's ID equals its cached clip's.
 
 Exit code 1 on any failure.
 """
 from __future__ import annotations
 
+import json
 import queue
 import socket
 import sys
@@ -62,6 +70,9 @@ from remote_kimodo_service.kimodo_client import KimodoClient  # noqa: E402
 from remote_kimodo_service.kimodo_contract import GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
 from solver_checks import synth_pose  # noqa: E402
+from gui_sequencer import (  # noqa: E402
+    FAILED as SEQ_FAILED, PENDING as SEQ_PENDING, SequencerLane, block_id, request_from_dict,
+)
 
 REAL_FIXTURE = MODULE_ROOT / "procedural_animation" / "tests" / "fixtures" / "kimodo_real_turn_around_2s.npz"
 
@@ -421,6 +432,213 @@ def check_text_and_hold(motion, rep: Report) -> None:
               f"{np.ptp(p0[:, :2], axis=0).max():.0f} cm), height and rotations untouched, original unchanged")
 
 
+# ---- 7 ---------------------------------------------------------------------------
+
+class SeqHarness:
+    """gui.py's event pump for the Sequencer, without Tk: the generation thread's and the
+    player's events, handed to SequencerLane on this one thread, plus its tick() - what
+    App._drain_events and App._poll do."""
+
+    def __init__(self, seq: SequencerLane, events: queue.Queue) -> None:
+        self.seq = seq
+        self.events = events
+        self.started: list[tuple[str, float]] = []     # (block title, when) in on-air order
+        self.fetched: list[str] = []
+        self.failed: list[str] = []
+        self.foreign = 0                               # 'started' events that were not ours
+        self.ended = False
+
+    def titles(self) -> list[str]:
+        return [t for t, _ in self.started]
+
+    def pump(self, seconds: float, until=None) -> bool:
+        deadline = time.perf_counter() + seconds
+        while True:
+            while True:
+                try:
+                    kind, payload = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "seq_fetched":
+                    block = self.seq.find(payload[0])
+                    self.seq.on_fetched(*payload)
+                    self.fetched.append(block.title if block else "?")
+                elif kind == "seq_failed":
+                    block = self.seq.find(payload[0])
+                    self.seq.on_failed(*payload)
+                    self.failed.append(block.title if block else "?")
+                elif kind == "started":
+                    if self.seq.on_started(*payload):
+                        self.started.append((self.seq.playing_block().title, time.perf_counter()))
+                    else:
+                        self.foreign += 1
+            self.ended = self.seq.tick() or self.ended
+            if until is not None and until():
+                return True
+            if time.perf_counter() >= deadline:
+                return until() if until is not None else True
+            time.sleep(0.01)
+
+
+def make_seq_player_factory(log: list, created: list, events: queue.Queue):
+    """As make_player_factory, plus gui.py's on_start: every clip taken posts 'started'."""
+    def make() -> LoopPlayer:
+        sender = Sender(face=False)
+        sender.pose.client = _OscLog(log)
+        player = LoopPlayer(sender)
+        player.on_start = lambda clip: events.put(("started", (id(clip.motion), time.perf_counter(), player.speed)))
+        created.append(player)
+        return player
+    return make
+
+
+def _max_gap(log: list, since: float) -> float:
+    times = [e[2] for e in list(log) if e[2] >= since]
+    return max((b - a for a, b in zip(times, times[1:])), default=0.0)
+
+
+def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
+    print("\n7. Sequencer: a timeline of prompts on the one player")
+    log: list = []
+    created: list = []
+    events: queue.Queue = queue.Queue()
+    A, B, C, D, E = ("A person waves", "A person jumps", "A person kicks", "A person spins", "A person bows")
+
+    def req(text: str):
+        return GenerationRequest.build(text, seed=0, seconds=1.0)
+
+    with tempfile.TemporaryDirectory() as tmp, FakeKimodo(delay_s=0.4) as fake:
+        cache = ClipCache(Path(tmp) / "cache")
+        lane = Lane(KimodoClient(fake.url), cache, rt)
+        lanes = ProceduralLane(make_seq_player_factory(log, created, events))
+        lanes.start()
+        post = lambda k, p=None: events.put((k, p))   # noqa: E731
+        seq = SequencerLane(lambda: lane, lanes, post, hold=held_in_place)
+        h = SeqHarness(seq, events)
+
+        for text in (A, B, C):
+            seq.add(req(text))
+        h.pump(0.6)
+        rep.check(fake.requests == 0 and all(b.state == SEQ_PENDING for b in seq.blocks) and not log,
+                  f"Send: 3 blocks on the timeline, nothing generated or sent ({fake.requests} requests)")
+
+        t0 = time.perf_counter()
+        seq.begin(0)
+        h.pump(8, until=lambda: h.started)
+        rep.check(h.titles()[:1] == [A] and h.fetched[:1] == [A],
+                  f"Play: the first block is generated and goes on air ({time.perf_counter() - t0:.1f} s)")
+        h.pump(8, until=lambda: len(h.fetched) == 3)
+        rep.check(h.fetched == [A, B, C] and fake.requests == 3,
+                  f"... the rest is generated in the background, in timeline order ({h.fetched})")
+        h.pump(8, until=lambda: len(h.started) >= 4)
+        first_on_air = h.started[0][1]
+        rep.check(h.titles()[:4] == [A, B, C, A],
+                  f"auto-continue + loop sequence: {' -> '.join(t.split()[-1] for t in h.titles()[:4])}")
+        gap = _max_gap(log, first_on_air)
+        rep.check(gap < 0.1 and all(e[1] == 1.0 for e in log),
+                  f"... continuous: present=1 throughout, largest gap between packets {gap * 1e3:.0f} ms")
+
+        seq.move(seq.blocks[2].uid, 1)     # A on air: C moves before B
+        h.pump(4, until=lambda: len(h.started) >= 5)
+        rep.check([b.title for b in seq.blocks] == [A, C, B] and h.titles()[4:5] == [C],
+                  "a reorder while A plays: C (moved before B) follows A")
+
+        seq.auto_continue = False
+        n = len(h.started)
+        h.pump(2.5)
+        player = lanes.player
+        rep.check(len(h.started) == n and player.passes >= 1 and player.queued == 0,
+                  f"auto-continue off: C loops ({player.passes} passes), nothing follows by itself")
+        t_continue = time.perf_counter()
+        seq.continue_()
+        h.pump(1, until=lambda: len(h.started) > n)
+        cut = h.started[-1][1] - t_continue if len(h.started) > n else float("inf")
+        rep.check(h.titles()[-1] == B and cut < 0.2, f"Continue cuts to the next block (B) at once ({cut * 1e3:.0f} ms)")
+
+        seq.auto_continue = True
+        fake.delay_s = 1.6
+        seq.add(req(D), 3)                  # after B (on air), not generated yet
+        t_b = h.started[-1][1]
+        since = time.perf_counter()
+        h.pump(8, until=lambda: h.titles()[-1] == D)
+        waited = h.started[-1][1] - t_b
+        gap = _max_gap(log, since)
+        rep.check(h.titles()[-1] == D and waited > 1.3 and gap < 0.1,
+                  f"the next block not ready yet: B loops until D is ({waited:.1f} s on B, a 1 s clip), "
+                  f"largest gap {gap * 1e3:.0f} ms")
+        fake.delay_s = 0.4
+
+        seq.loop_sequence = False
+        n_log = len(log)
+        h.pump(4, until=lambda: h.ended)
+        tail = [e[1] for e in log[n_log:]]
+        h.pump(0.3)
+        rep.check(h.ended and not seq.active and seq.finished and tail and tail[-1] == 0.0
+                  and tail.count(0.0) == 1 and len(log) == n_log + len(tail),
+                  "loop sequence off: the last block (D) plays out, one present=0, then silence")
+
+        requests = fake.requests
+        seq.add(req(E))
+        h.pump(0.8)
+        rep.check(fake.requests == requests and seq.blocks[-1].state == SEQ_PENDING,
+                  "after the end, a new block is not requested until Play")
+
+        fake.mode = "error"
+        h.ended = False
+        n = len(h.started)
+        t0 = time.perf_counter()
+        seq.begin(0)
+        h.pump(10, until=lambda: h.ended or not seq.active)
+        session = h.titles()[n:]
+        rep.check(h.started[n][1] - t0 < 0.2 if len(h.started) > n else False,
+                  "Play again: generated blocks go on air at once, no Spark needed")
+        rep.check(h.failed == [E] and session == [A, C, B, D] and fake.requests == requests + 1,
+                  f"a failing block (E) is requested once, marked failed, and skipped: {session}")
+        fake.mode = "ok"
+
+        seq.begin(0)
+        h.pump(3, until=lambda: lanes.player.queued == 1)
+        released = seq.release()
+        rep.check(released and not seq.active and lanes.player.queued == 0 and lanes.player.loop is True,
+                  "the Queue takes over: the waiting block is taken back, the Queue's loop restored")
+        n_foreign = h.foreign
+        lanes.deliver(lanes.epoch, held_in_place(motion), "queue clip")
+        h.pump(3, until=lambda: h.foreign > n_foreign)
+        rep.check(h.foreign > n_foreign, "... and the Queue's clip goes on air as the Queue's, not the sequence's")
+
+        # A block's ID is its cached clip's: the tile in "Generated motion" and the block
+        # on the timeline read the same.
+        entries = cache.entries()
+        ids_ok = entries and all(block_id(request_from_dict(e.meta)) == "#" + e.path.stem[-12:-6]
+                                 for e in entries)
+        rep.check(bool(ids_ok), f"every cached clip's ID (from its meta) matches its file's key ({len(entries)} clips)")
+
+        data = json.loads(json.dumps(seq.to_json()))
+        seq2 = SequencerLane(lambda: lane, lanes, post, hold=held_in_place)
+        seq2.load_json(data)
+        same = ([b.request for b in seq2.blocks] == [b.request for b in seq.blocks]
+                and (seq2.auto_continue, seq2.loop_sequence, seq2.stay_in_place)
+                == (seq.auto_continue, seq.loop_sequence, seq.stay_in_place))
+        rep.check(same and [b.ident for b in seq2.blocks] == [b.ident for b in seq.blocks],
+                  f"JSON: save -> load gives the same {len(seq2.blocks)} blocks, IDs and settings")
+        bad = [{"format": "something else", "version": 1, "blocks": []},
+               {**data, "version": 99},
+               {**data, "blocks": [{**data["blocks"][0], "num_frames": 400}]},
+               {**data, "blocks": [{k: v for k, v in data["blocks"][0].items() if k != "prompt"}]},
+               {**data, "blocks": "not a list"}]
+        refused = 0
+        for d in bad:
+            try:
+                seq2.load_json(d)
+            except ValueError:
+                refused += 1
+        rep.check(refused == len(bad) and len(seq2.blocks) == len(seq.blocks),
+                  f"JSON: {refused}/{len(bad)} broken files refused, the timeline left as it was")
+        seq2.close()
+        seq.close()
+        lanes.shutdown()
+
+
 def main() -> int:
     rt = Retargeter(load_soma77())
     lane = Lane(KimodoClient("http://127.0.0.1:1"), ClipCache(Path(tempfile.gettempdir()) / "unused"), rt)
@@ -433,7 +651,8 @@ def main() -> int:
     check_in_flight(rt, rep)
     check_queue_edit(motion, rep)
     check_text_and_hold(motion, rep)
-    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (gui checks 1-6)")
+    check_sequencer(rt, motion, rep)
+    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (gui checks 1-7)")
     return 1 if rep.failures else 0
 
 

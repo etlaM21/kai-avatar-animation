@@ -11,7 +11,8 @@ Two motion lanes, one seam:
   UDP 11111 encoders → Manny → MetaHuman. Verified driving the MetaHuman (`55a284d`).
 - **One GUI for both (2026-10-09):** `gui.py` (module root since 2026-10-16), a Tracking tab and a Prompt tab;
   since 2026-10-16 both lanes run and send at once, each muted from a shared status
-  report (see "gui.py").
+  report (see "gui.py"). Since 2026-12-09 the Prompt tab has two sub-tabs, **Queue** and
+  **Sequencer** (a timeline of prompts, `gui_sequencer.py`; branch `feat/prompt-sequencer`).
 
 The documents, and what each one is for:
 
@@ -94,7 +95,8 @@ needs torch/CUDA runs on the Spark, in its own venv (`remote_kimodo_service\requ
 ```
 README.md, CLAUDE.md, TODO.md, *_FINDINGS/_Findings.md, requirements*.txt, venv\ (untracked)
 gui.py                  the one GUI, both lanes (shared, so at the root)
-tests\                  gui_checks.py (the GUI's two lanes: side by side, mute, hold)
+gui_sequencer.py        the Prompt tab's Sequencer sub-tab (imported by gui.py only)
+tests\                  gui_checks.py (the GUI's two lanes: side by side, mute, hold; the Sequencer)
 live_link\              shared by both lanes: subjects.py (the Live Link subject names),
                         pose_osc.py (pose → OSC 9001), face.py (Live Link Face → UDP 11111)
 mirroring\              live lane only; flat modules that import each other by name
@@ -185,6 +187,10 @@ Manny AnimBP, IK Retargeter, `ABP_Face`) is reused untouched.
   same pieces as the CLI (one generation thread, the cache, `LoopPlayer`) - see "gui.py".
   Run for real with the Spark and Unreal on 2026-10-13 (Prompt tab); both lanes at once
   with the camera (2026-10-16) is still to be run for real.
+- Sequencer (2026-12-09, Malte): a timeline of prompts in the Prompt tab, generated in
+  the background in timeline order and played in order on the same `LoopPlayer`, plain
+  hard cuts (transitions are a later architectural step). Offline only so far: checked
+  with a fake Spark and as a window; not yet with the real Spark and Unreal.
 - ARDY streaming, the mixer with the webcam lane, and ARDY-SOMA are later
   (`procedural-animation.md` §6).
 
@@ -635,9 +641,17 @@ the mute that holds the last frame:
 5. **Queue editing and player restart** (remove/reorder via `clear_pending`; a restart
    carries the current and queued clips in order; Stop starts a new session).
 6. **Generation-time text, stay in place.**
+7. **Sequencer** (`gui_sequencer.SequencerLane`, real player, fake Spark): Send generates
+   nothing; Play plays the first block and generates the rest in timeline order;
+   auto-continue + loop sequence; a reorder while playing; manual mode loops until
+   Continue, which cuts at once; a next block not ready - the current one loops, no gap
+   in the packets; a failed block is skipped; the end of a non-looping sequence holds
+   once; nothing is requested outside a session; the Queue taking over; JSON round trip
+   and refusals; a block's ID equals its cached clip's.
 
-Current state (2026-10-16): 34 checks, all pass. Checks 1-3 were verified to fail
-when the held frame or the face mute is broken.
+Current state (2026-12-09): 52 checks, all pass. Checks 1-3 were verified to fail
+when the held frame or the face mute is broken; the Continue check failed on the first
+version of the Sequencer (the next tick took the block back before the player saw it).
 
 Then the Unreal check, stage by stage like `tests/ue_head_probe.py`: stream a handful
 of known poses and read the MetaHuman bones back - rotations (`--measure`) **and**
@@ -704,7 +718,44 @@ history (Replay), the cache as a Library, Play file… (BVH/NPZ), a Spark indica
 CLI's, except loop (on, as in the REPL). Live: loop; speed from the next clip start;
 stay in place for clips finishing after the change. Advanced + **Apply**: Spark URL,
 timeout, cache dir, model, send rate, head channel, dry run (a player restart carries
-the current and queued clips). Targets are shared with Tracking › Advanced.
+the current and queued clips). Targets are shared with Tracking › Advanced. Since
+2026-12-09 all of this is the **Queue** sub-tab; the **Sequencer** sub-tab sits next to it.
+
+**Sequencer sub-tab** (`gui_sequencer.py`, decided by Malte 2026-12-09) - a timeline of
+prompts on the same player, cache, `Lane` and Spark settings as the Queue:
+
+- **Timeline:** one track, left to right, horizontal scroll; blocks packed end to end
+  (no gaps), width = length (max 10 s), titled by the prompt, with an ID `#xxxxxx` = the
+  first 6 hex of the cache key (the same clip has the same ID everywhere, in every
+  session; it is also the end of the cache file's name). Drag to reorder; Delete removes;
+  double-click edits (a changed block is generated again); right-click: play from here,
+  edit, retry, delete.
+- **Transport:** Play, Continue (cuts at once), Stop. *Auto-continue* (on: the next block
+  at the end of the current pass; off: the current block loops until Continue). *Loop
+  sequence* (on: first after last; off: the last block plays once, then one present=0).
+  Save / Load JSON (`"format": "kai-sequence"`, version 1: the blocks' requests and these
+  settings, no motion data; default folder `assets\kimodo\sequences\`).
+- **New block:** prompt + duration; Send appends a block and **generates nothing**.
+  Advanced (collapsed): steps, seed (+ random, drawn at Send so a saved sequence repeats
+  exactly), stay in place (from the next block on).
+- **Generated motion:** every cache clip as a tile with its ID (newest first, filter);
+  drag one into the timeline, double-click appends - it arrives as a cache hit.
+- **Generation:** only while a sequence runs (Play .. Stop/end). Play generates the first
+  block and plays it; one thread (`sequencer-generation`) generates the rest in timeline
+  order from the block on air, then the ones before it, one request at a time. A
+  generated block keeps its motion, so a second Play needs no Spark. A failed block is
+  skipped (Retry, or the next Play retries it).
+- **Never a frozen pose:** if the next block is not ready, the one on air loops until it
+  is. `SequencerLane` keeps at most one clip in the player's queue (via
+  `ProceduralLane.rearrange`) and learns what is on air from the player's `on_start`
+  event, never by assumption. Continue sends `skip()` once per request.
+- **One player, the last one used wins:** Play here = Stop playback for the Queue (player
+  restart, new epoch); a clip queued in the Queue ends the sequence (`release()`), its
+  block on air loops until that clip takes over; Stop playback in the Queue stops the
+  sequence too.
+- `gui_sequencer.py` never imports `gui.py` (that runs as `__main__` and would load
+  twice): `ProceduralLane`, `held_in_place`, the palette and `CollapsibleSection` are
+  handed in.
 
 **Generation time** per clip: fresh = Spark GPU time + link (+ queue), from the
 response; cached = the ORIGINAL GPU time and date, which the Spark already writes into

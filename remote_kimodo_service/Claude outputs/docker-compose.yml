@@ -1,0 +1,58 @@
+# The Kimodo service on the DGX Spark: one container, built from ./Dockerfile.
+# This file only stores the run flags, so every command is short and safe to repeat:
+#
+#   docker compose up -d --build   start (or rebuild + replace); if it is already running,
+#                                  nothing happens - never a second copy
+#   docker compose ps              running? starting / healthy / unhealthy?
+#   docker compose logs -f         its output ("Model loaded", requests, timings)
+#   docker compose restart         after a `git pull`
+#   docker compose down            stop it and free the GPU memory
+#
+# Only one copy can exist: the container has a fixed name, and kimodo_service.py also
+# refuses to start (before loading anything) while another instance, in Docker or in a
+# venv, holds its lock file or port 9000.
+
+name: kimodo
+
+services:
+  kimodo:
+    build:
+      context: .
+      additional_contexts:
+        wheels: ${HOME}/wheels
+        kimodo_src: ${HOME}/kimodo-src
+    image: kaspar/kimodo:spark
+    container_name: kimodo-service
+
+    # Host networking: the service binds the Spark's own 127.0.0.1:9000 as before, so
+    # nothing is reachable from the network and the laptop's SSH tunnel is unchanged.
+    network_mode: host
+
+    # "no": started and stopped only by you. "unless-stopped" would also bring it back
+    # after a reboot or a crash.
+    restart: "no"
+
+    # Your user on the Spark (check with `id -u` / `id -g`), so files in the cache and
+    # timing_log.txt stay yours.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+
+    volumes:
+      - ./:/app                                          # code from git; timing_log.txt lands here
+      - /opt/huggingface_cache:/opt/huggingface_cache   # weights, HF token, the instance lock
+
+    # environment:
+    #   HF_HUB_OFFLINE: "1"     # once everything is cached: a show never needs huggingface.co
+
+    stop_grace_period: 20s     # let a running generation finish
+    shm_size: "16gb"
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
