@@ -43,6 +43,13 @@ END_EFFECTORS = ["LeftHand", "RightHand", "LeftFoot", "RightFoot"]
 # posed_joints it came from. float32 metres over a chain: ~1e-5 m. A convention slip or a
 # transposed rotation misses by decimetres. 1 cm, as a refusal threshold.
 TOL_WINDOW_FK_M = 0.01
+# Except these: in Kimodo's 30-joint skeleton the hand end joints hang straight off the
+# hand (T-pose offsets), while the 77-joint output puts the fingertips through the fixed
+# relaxed-hands pose. Measured on the real fixture (kimodo_real_turn_around_2s.npz):
+# MiddleEnd 6.02 / 4.85 cm, ThumbEnd 3.05 / 2.29 cm (left / right), constant - the first
+# Spark run refused on exactly 6.02 cm (2026-12-14). The constraint is right as it is: it
+# carries the 30-joint data the model itself predicts. These are reported, not refused.
+HAND_END_JOINTS = ("LeftHandThumbEnd", "LeftHandMiddleEnd", "RightHandThumbEnd", "RightHandMiddleEnd")
 
 OUTPUT_KEYS = ("global_rot_mats", "root_positions", "posed_joints", "smooth_root_pos", "foot_contacts")
 
@@ -75,6 +82,10 @@ class SegmentInfo:
     # is what should bring these to ~0; they are the first seam measurement.
     history_error_cm: float | None = None
     closing_error_cm: float | None = None
+    # The windows' constraint FK vs their own posed_joints (KimodoBackend): body joints,
+    # and the hand end joints apart (see HAND_END_JOINTS).
+    window_fk_body_cm: float | None = None
+    window_fk_hand_end_cm: float | None = None
     constraints_s: float = 0.0
     model_s: float = 0.0
 
@@ -88,6 +99,9 @@ class SegmentInfo:
             out["history_error_cm"] = _round(self.history_error_cm)
         if self.closing_frames:
             out["closing_error_cm"] = _round(self.closing_error_cm)
+        if self.window_fk_body_cm is not None:
+            out["window_fk_body_cm"] = _round(self.window_fk_body_cm)
+            out["window_fk_hand_end_cm"] = _round(self.window_fk_hand_end_cm)
         return out
 
 
@@ -125,6 +139,8 @@ def generate_segment(backend: ChainBackend, req: GenerationRequest) -> tuple[dic
         origin = hist.smooth_root_pos[0, [0, 2]].astype(np.float64)
         info.origin_xz_m = [float(origin[0]), float(origin[1])]
 
+    if hasattr(backend, "window_fk_cm"):
+        backend.window_fk_cm = None
     t0 = time.perf_counter()
     constraints: list = []
     heading = None
@@ -138,6 +154,9 @@ def generate_segment(backend: ChainBackend, req: GenerationRequest) -> tuple[dic
                                            with_heading=False)
         constraints += cs
     info.constraints_s = time.perf_counter() - t0
+    fk = getattr(backend, "window_fk_cm", None)      # (body, hand ends) worst over the windows
+    if fk is not None:
+        info.window_fk_body_cm, info.window_fk_hand_end_cm = fk
 
     t0 = time.perf_counter()
     out = backend.generate(req.prompt, total, req.steps, constraints, heading)
@@ -170,6 +189,7 @@ class KimodoBackend:
         self.fps = float(model.fps)
         self.cfg_weight = list(cfg_weight)
         self.cfg_type = cfg_type
+        self.window_fk_cm: tuple[float, float] | None = None   # set per request by generate_segment's calls
 
     def window_constraints(self, window: MotionWindow, frame_indices: list[int],
                            with_heading: bool) -> tuple[list, float | None]:
@@ -195,11 +215,18 @@ class KimodoBackend:
         # Proof that the constraint means the window: from_dict's FK (30 joints) must land
         # on the window's own 77-joint positions, joint by joint name.
         fk = fb.global_joints_positions.detach().cpu().numpy()
-        idx77 = [list(skel77.bone_order_names).index(n) for n in skel30.bone_order_names]
-        err = float(np.linalg.norm(fk - window.posed_joints[:, idx77], axis=-1).max())
-        if err > TOL_WINDOW_FK_M:
-            raise ChainError(f"the window's constraint FK misses its posed_joints by {err * 100:.2f} cm "
-                             f"(rotation convention?)")
+        names30 = list(skel30.bone_order_names)
+        idx77 = [list(skel77.bone_order_names).index(n) for n in names30]
+        per_joint = np.linalg.norm(fk - window.posed_joints[:, idx77], axis=-1).max(axis=0)   # (30,)
+        ends = np.array([n in HAND_END_JOINTS for n in names30])
+        body_err = float(per_joint[~ends].max())
+        end_err = float(per_joint[ends].max()) if ends.any() else 0.0
+        if body_err > TOL_WINDOW_FK_M:
+            worst = names30[int(np.argmax(np.where(ends, -1.0, per_joint)))]
+            raise ChainError(f"the window's constraint FK misses its posed_joints by {body_err * 100:.2f} cm "
+                             f"at {worst} (rotation convention?)")
+        prev = self.window_fk_cm or (0.0, 0.0)
+        self.window_fk_cm = (max(prev[0], body_err * 100), max(prev[1], end_err * 100))
 
         heading = None
         if with_heading:

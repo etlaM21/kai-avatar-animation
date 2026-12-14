@@ -148,6 +148,9 @@ def main(argv=None) -> int:
             bits.append(f"history err {m['history_error_cm']:.3f} cm, heading {m.get('heading_deg')} deg")
         if m.get("closing_error_cm") is not None:
             bits.append(f"closing err {m['closing_error_cm']:.3f} cm")
+        if m.get("window_fk_body_cm") is not None:
+            bits.append(f"window FK body {m['window_fk_body_cm']:.3f} cm, "
+                        f"fingertips {m['window_fk_hand_end_cm']:.2f} cm")
         bits.append(repr(req.prompt))
         lines.append("  " + "  ".join(bits))
         print(lines[-1], f"({time.perf_counter() - t0:.1f} s wall)")
