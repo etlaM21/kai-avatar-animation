@@ -252,7 +252,14 @@ class KimodoBackend:
             # Kimodo._multiprompt passes a tensor of shape [B]; one sample here.
             kwargs["first_heading_angle"] = torch.tensor([heading], dtype=torch.float32, device=self._device())
         with torch.no_grad():
-            out = self.model(prompt, num_frames, num_denoising_steps=steps, constraint_lst=constraints,
+            # prompts as a ONE-ELEMENT LIST, not a str. Upstream bug (kimodo 1.0.0, ~/kimodo-src
+            # 1aece8c): with a single str prompt __call__ squeezes the batch dimension away and
+            # then still runs post-processing, which asserts a batch dimension
+            # (kimodo/model/kimodo_model.py:542 -> kimodo/postprocess.py:214, "local_rot_mats
+            # should be 5D"; hit on the Spark 2026-12-14). A list keeps the batch of 1 - the
+            # same call shape the plain path in kimodo_service.py has always used - and the
+            # batch is stripped below. A flat constraint_lst is shared across the batch.
+            out = self.model([prompt], num_frames, num_denoising_steps=steps, constraint_lst=constraints,
                              cfg_weight=self.cfg_weight, cfg_type=self.cfg_type,
                              post_processing=True,      # foot skate + exact constraints (invariant 11)
                              return_numpy=True, **kwargs)
@@ -264,7 +271,7 @@ class KimodoBackend:
             if hasattr(a, "detach"):
                 a = a.detach().float().cpu().numpy()
             a = np.asarray(a)
-            # A single str prompt is squeezed by Kimodo; strip a leftover batch of 1 anyway.
+            # The batch of 1 from the list prompt above.
             if a.ndim >= 2 and a.shape[0] == 1 and a.shape[1] == num_frames:
                 a = a[0]
             res[k] = a
