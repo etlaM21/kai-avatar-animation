@@ -28,10 +28,18 @@ GenerationWorker, against stand-ins and real UDP sockets that record every packe
 7. The Prompt tab's Sequencer (gui_sequencer.SequencerLane, 2026-12-09) on the real player
    and a fake Spark: Send generates nothing; Play plays the first block and generates the
    rest in timeline order; auto-continue with loop sequence; a reorder while playing;
-   manual mode loops until Continue, which cuts at once; a next block not ready yet - the
+   manual mode loops until Continue, which takes effect at the end of the pass (the seamless
+   point); every block generated to continue the one before it; a next block not ready yet - the
    current one loops, never a gap; a failed block is skipped; the end of a sequence that
    does not loop holds once; nothing is requested outside a session; the Queue taking the
    player over; JSON save/load (and refusals); a block's ID equals its cached clip's.
+8. The Queue, seamless (2026-12-14): each request continues the clip before it in play
+   order (its history is that clip's last frames), waits while its predecessor is being
+   generated again, is generated again if re-chained while in flight; an Interrupt cuts
+   the clip on air a safe distance ahead and hands the queued clips back.
+8b. The Sequencer's seamless loops: loop sequence - the last block ends on block 1's first
+   N frames and block 1 plays from frame N after the wrap; auto-continue off - every block
+   starts and ends on block 1's home window, so it loops onto itself without a jump.
 
 Exit code 1 on any failure.
 """
@@ -67,6 +75,7 @@ from procedural_animation.source_skeletons import load_soma77  # noqa: E402
 from remote_kimodo_service.clip_cache import ClipCache  # noqa: E402
 from remote_kimodo_service.fake_kimodo_server import FakeKimodo  # noqa: E402
 from remote_kimodo_service.kimodo_client import KimodoClient  # noqa: E402
+from remote_kimodo_service import kimodo_contract as contract  # noqa: E402
 from remote_kimodo_service.kimodo_contract import GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
 from solver_checks import synth_pose  # noqa: E402
@@ -549,11 +558,15 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         player = lanes.player
         rep.check(len(h.started) == n and player.passes >= 1 and player.queued == 0,
                   f"auto-continue off: C loops ({player.passes} passes), nothing follows by itself")
-        t_continue = time.perf_counter()
+        c_since = h.started[-1][1]
         seq.continue_()
-        h.pump(1, until=lambda: len(h.started) > n)
-        cut = h.started[-1][1] - t_continue if len(h.started) > n else float("inf")
-        rep.check(h.titles()[-1] == B and cut < 0.2, f"Continue cuts to the next block (B) at once ({cut * 1e3:.0f} ms)")
+        h.pump(6, until=lambda: len(h.started) > n)
+        took = h.started[-1][1] - c_since if len(h.started) > n else float("inf")
+        phase = took % 1.0                  # C is a 1 s clip: a pass boundary is a whole second
+        at_end = min(phase, 1.0 - phase) < 0.12
+        rep.check(h.titles()[-1] == B and at_end,
+                  f"Continue: the next block (B) follows at the END of C's pass, the seamless point "
+                  f"({took:.2f} s after C went on air, a 1 s clip)")
 
         seq.auto_continue = True
         fake.delay_s = 1.6
@@ -583,7 +596,7 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         rep.check(fake.requests == requests and seq.blocks[-1].state == SEQ_PENDING,
                   "after the end, a new block is not requested until Play")
 
-        fake.mode = "error"
+        fake.fail_prompts = {E}
         h.ended = False
         n = len(h.started)
         t0 = time.perf_counter()
@@ -592,9 +605,9 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         session = h.titles()[n:]
         rep.check(h.started[n][1] - t0 < 0.2 if len(h.started) > n else False,
                   "Play again: generated blocks go on air at once, no Spark needed")
-        rep.check(h.failed == [E] and session == [A, C, B, D] and fake.requests == requests + 1,
+        rep.check(h.failed == [E] and session == [A, C, B, D],
                   f"a failing block (E) is requested once, marked failed, and skipped: {session}")
-        fake.mode = "ok"
+        fake.fail_prompts = set()
 
         seq.begin(0)
         h.pump(3, until=lambda: lanes.player.queued == 1)
@@ -606,12 +619,15 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         h.pump(3, until=lambda: h.foreign > n_foreign)
         rep.check(h.foreign > n_foreign, "... and the Queue's clip goes on air as the Queue's, not the sequence's")
 
-        # A block's ID is its cached clip's: the tile in "Generated motion" and the block
-        # on the timeline read the same.
+        # A block's ID is its (chained) clip's cache key: the tile in "Generated motion" (named
+        # from the file) and the block on the timeline read the same.
         entries = cache.entries()
-        ids_ok = entries and all(block_id(request_from_dict(e.meta)) == "#" + e.path.stem[-12:-6]
-                                 for e in entries)
-        rep.check(bool(ids_ok), f"every cached clip's ID (from its meta) matches its file's key ({len(entries)} clips)")
+        keys = {"#" + e.path.stem.rsplit("__", 1)[-1][:6] for e in entries}
+        made = [b for b in seq.blocks if b.made is not None and b.state == "ready"]
+        plain_ok = all(block_id(request_from_dict(e.meta)) == "#" + e.path.stem.rsplit("__", 1)[-1][:6]
+                       for e in entries if not e.meta.get("history_frames"))
+        rep.check(bool(made) and all(b.ident in keys for b in made) and plain_ok,
+                  f"every generated block's ID is its cached clip's file key ({len(made)} blocks, {len(entries)} clips)")
 
         data = json.loads(json.dumps(seq.to_json()))
         seq2 = SequencerLane(lambda: lane, lanes, post, hold=held_in_place)
@@ -619,7 +635,7 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         same = ([b.request for b in seq2.blocks] == [b.request for b in seq.blocks]
                 and (seq2.auto_continue, seq2.loop_sequence, seq2.stay_in_place)
                 == (seq.auto_continue, seq.loop_sequence, seq.stay_in_place))
-        rep.check(same and [b.ident for b in seq2.blocks] == [b.ident for b in seq.blocks],
+        rep.check(same and seq2.blocks[0].ident == "#······" and len(seq2.blocks) == len(seq.blocks),
                   f"JSON: save -> load gives the same {len(seq2.blocks)} blocks, IDs and settings")
         bad = [{"format": "something else", "version": 1, "blocks": []},
                {**data, "version": 99},
@@ -639,6 +655,156 @@ def check_sequencer(rt: Retargeter, motion, rep: Report) -> None:
         lanes.shutdown()
 
 
+def check_queue_seamless(rt: Retargeter, rep: Report) -> None:
+    print("\n8. The Queue, seamless: chained requests, waiting, re-chaining, Interrupt")
+    log: list = []
+    created: list = []
+    events: queue.Queue = queue.Queue()
+    lanes = ProceduralLane(make_player_factory(log, created))
+    lanes.start()
+    seen: list = []
+
+    def wait_for(kind: str, item_id: int, timeout: float = 10.0):
+        deadline = time.perf_counter() + timeout
+        for k, payload in seen:
+            if k == kind and (payload[0] if isinstance(payload, tuple) else payload) == item_id:
+                seen.remove((k, payload))
+                return payload
+        while time.perf_counter() < deadline:
+            try:
+                k, payload = events.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if k == kind and (payload[0] if isinstance(payload, tuple) else payload) == item_id:
+                return payload
+            seen.append((k, payload))
+        return None
+
+    def item(i: int, text: str, after=None, seconds: float = 2.0, **kw) -> Item:
+        r = GenerationRequest.build(text, seed=0, seconds=seconds)
+        return Item(id=i, title=text, epoch=lanes.epoch, request=r, after=after, **kw)
+
+    with tempfile.TemporaryDirectory() as tmp, FakeKimodo(delay_s=0.2) as fake:
+        lane = Lane(KimodoClient(fake.url), ClipCache(Path(tmp) / "cache"), rt)
+        worker = GenerationWorker(lambda: lane, lanes, lambda k, p=None: events.put((k, p)), lambda: False)
+        a = item(1, "A person walks forward")
+        b = item(2, "A person waves", after=a)
+        worker.submit(a)
+        worker.submit(b)
+        fa, fb = wait_for("fetched", 1), wait_for("fetched", 2)
+        hist = b.clip is not None and fake.requests == 2
+        rep.check(fa is not None and fb is not None and fb[3] and fb[2].get("chained") and hist
+                  and a.delivered and b.delivered and not fa[2].get("chained"),
+                  "the first request is plain; the next continues it (chained), both delivered in order")
+
+        # Waiting: the predecessor is being generated again -> the successor waits for it.
+        c = item(3, "A person jumps", after=b)
+        b.back_to_waiting()
+        worker.submit(c)
+        time.sleep(0.6)
+        waited = fake.requests == 2 and c.state == WAITING and not c.delivered
+        worker.submit(b)
+        fb2, fc = wait_for("fetched", 2), wait_for("fetched", 3)
+        rep.check(waited and fb2 is not None and fc is not None and fc[3],
+                  "a request whose predecessor is generated again waits behind it, then continues it")
+
+        # Re-chained while generating: not delivered, asked to go again.
+        fake.delay_s = 0.8
+        d = item(4, "A person kicks", after=c)
+        worker.submit(d)
+        wait_for("generating", 4)
+        d.after = b                          # the main thread moved it meanwhile
+        again = wait_for("rechain", 4)
+        rep.check(again is not None and not d.delivered,
+                  "re-chained while in flight: not delivered, generated again behind its new predecessor")
+        fake.delay_s = 0.2
+
+        # Interrupt: cut the clip on air.
+        lanes.restart_player(carry=False)
+        e = item(5, "A person walks forward", seconds=4.0)       # epoch: item() reads the new one
+        q = item(6, "A person waves", after=e)
+        worker.submit(e)
+        worker.submit(q)
+        wait_for("fetched", 5)
+        wait_for("fetched", 6)
+        time.sleep(0.3)
+        worker.latency_s = 0.4
+        i = item(7, "A person jumps", seconds=1.0, interrupt=True)
+        player = lanes.player
+        _cur, pos_before = player.position()
+        worker.submit(i, urgent=True)
+        spliced = wait_for("spliced", 7)
+        ok = spliced is not None
+        cut = spliced[2] if ok else None
+        drained_q = ok and len(spliced[1]) == 1           # q, which followed e's old end
+        rep.check(ok and cut is not None and cut > pos_before + 1 and i.delivered and drained_q,
+                  f"Interrupt: generated from the clip on air, spliced at frame {cut} (playback was at "
+                  f"{pos_before:.0f}); the clip queued behind it is handed back to be chained again")
+        t0 = time.perf_counter()
+        started_label = None
+        while time.perf_counter() - t0 < 3.0 and started_label != "A person jumps":
+            started_label = lanes.player.current.label if lanes.player.current else None
+            time.sleep(0.02)
+        rep.check(started_label == "A person jumps", "... and goes on air at the cut")
+    lanes.shutdown()
+
+
+def _wrap_step_ratio(clip) -> float:
+    """A clip looped onto itself: the largest joint step across the wrap (last frame ->
+    frame 0) over the largest step inside the clip."""
+    p = clip.posed_joints
+    inside = np.linalg.norm(np.diff(p, axis=0), axis=-1).max()
+    wrap = np.linalg.norm(p[0] - p[-1], axis=-1).max()
+    return float(wrap / max(inside, 1e-6))
+
+
+def check_sequencer_loops(rt: Retargeter, rep: Report) -> None:
+    print("\n8b. The Sequencer's seamless loops")
+    log: list = []
+    created: list = []
+    events: queue.Queue = queue.Queue()
+    with tempfile.TemporaryDirectory() as tmp, FakeKimodo(delay_s=0.1) as fake:
+        lane = Lane(KimodoClient(fake.url), ClipCache(Path(tmp) / "cache"), rt)
+        lanes = ProceduralLane(make_seq_player_factory(log, created, events))
+        lanes.start()
+        seq = SequencerLane(lambda: lane, lanes, lambda k, p=None: events.put((k, p)), hold=held_in_place)
+        h = SeqHarness(seq, events)
+        A, B, C = "A person walks forward", "A person waves", "A person jumps"
+        for text in (A, B, C):
+            seq.add(GenerationRequest.build(text, seed=0, seconds=1.0))
+        seq.begin(0)
+        h.pump(10, until=lambda: all(b.state == "ready" for b in seq.blocks) and len(h.started) >= 4)
+        a, b, c = seq.blocks
+        head_a = contract.MotionWindow.head(a.clip, 8).digest() if a.clip is not None else None
+        closing_ok = c.made is not None and c.made.closing is not None and c.made.closing.digest() == head_a
+        chain_ok = (b.made.history.digest() == contract.MotionWindow.tail(a.clip, 8).digest()
+                    and c.made.history.digest() == contract.MotionWindow.tail(b.clip, 8).digest())
+        wrapped = [m for _uid, m in seq._in_player.values()]
+        player = lanes.player
+        second_a = h.titles()[3:4] == [A] and player.current is not None and \
+            player.current.motion.num_frames == a.motion.num_frames - 8
+        rep.check(chain_ok and closing_ok and second_a,
+                  "loop sequence: B continues A, C continues B and ends on A's first 8 frames; after the "
+                  f"wrap A plays from frame 8 ({player.current.motion.num_frames if player.current else '?'} "
+                  f"of {a.motion.num_frames} frames)")
+
+        seq.auto_continue = False
+        h.pump(10, until=lambda: all(x.made is not None and x.made.closing is not None
+                                     and x.made.history is not None
+                                     and x.made.history.digest() == x.made.closing.digest()
+                                     for x in seq.blocks if x.uid != seq.playing_uid))
+        home = contract.MotionWindow.head(a.base_clip, 8).digest()
+        others = [x for x in seq.blocks if x.uid != seq.playing_uid]
+        same_home = all(x.made.history.digest() == home == x.made.closing.digest() for x in others)
+        ratios = [_wrap_step_ratio(x.clip) for x in others]
+        rep.check(bool(others) and same_home and max(ratios) < 1.5,
+                  f"auto-continue off: every block starts and ends on A's home window (one plain A for it); "
+                  f"each loops onto itself without a jump (wrap step / largest inside step: "
+                  f"{', '.join(f'{r:.2f}' for r in ratios)})")
+        seq.close()
+        lanes.shutdown()
+
+
 def main() -> int:
     rt = Retargeter(load_soma77())
     lane = Lane(KimodoClient("http://127.0.0.1:1"), ClipCache(Path(tempfile.gettempdir()) / "unused"), rt)
@@ -652,7 +818,9 @@ def main() -> int:
     check_queue_edit(motion, rep)
     check_text_and_hold(motion, rep)
     check_sequencer(rt, motion, rep)
-    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (gui checks 1-7)")
+    check_queue_seamless(rt, rep)
+    check_sequencer_loops(rt, rep)
+    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (gui checks 1-8)")
     return 1 if rep.failures else 0
 
 

@@ -2,7 +2,11 @@
 
 **Status, 2026-12-14:** decisions answered by Malte (§6). Milestone 2 written (the Spark side:
 `kimodo_chaining.py`, `/generate` with `history`/`closing`, contract v2, `seam_metrics.py`,
-`tools/chain_offline.py`; offline check 8). Not yet run on the Spark.
+`tools/chain_offline.py`; offline check 8), run on the Spark (§3b). Milestone 3 written (the
+Windows engine, §3 "As built"; offline check 9). Milestones 4-6 written the same day (§5a): the
+REPL on the engine, the Queue and the Sequencer chained, the recorder, the docs. All offline
+(mock and fake Spark); **the run against the real Spark and Unreal is Malte's next step**
+(`TODO.md` §12).
 
 The goal: prompts arrive while the character moves. Each prompt becomes one Kimodo
 segment, and segments play back to back with no pop, jump, slide or heading snap at the
@@ -102,6 +106,28 @@ That is 8 frames: global rotations, root and smoothed root, about 25 KB, as a ba
 | `run_queue.py` | flags on `procedural_conductor.py` | `--mock`, `--record file.npz`, `--demo` (scripted prompt list); `--dry-run` exists already |
 | `api.py` | none (Malte, 2026-12-14) | the GUI and the REPL are the control surface; `/i` in the REPL and an Interrupt button in the Queue for `mode=interrupt` |
 
+**As built (milestone 3, 2026-12-14).** Names differ from the table where the code was simpler:
+- `timeline.py`: `Segment` (the table's `FrameBlock`: the raw `KimodoClip` + its
+  `RetargetedMotion` + meta) and `TimelineBuffer` (absolute frames, `playhead`, `tail`,
+  `history_window`, `truncate_after`, `sample` across boundaries, `trim_history`, a
+  `version` that moves on every truncation).
+- `segment_generator.py`: `SparkSegmentGenerator` wraps `Lane.fetch_detailed` (so validate →
+  cache → retarget exists once; a v1 cache file, which cannot be continued, is asked for again
+  with `refresh=True`), `MockSegmentGenerator` (library BVH motion turned and moved onto the
+  history, the history's own velocity eased into it over 10 frames, ending exactly on a
+  closing window; latency and a hook for failures). `fake_kimodo_server.py` chains through the
+  mock's `make_clip`.
+- `motion_scheduler.py`: `MotionQueueConfig`, `MotionScheduler` (`append`, `interrupt`,
+  `clear_queue`, one worker, `process_one` for deterministic checks). **Append goes after the
+  last segment the user asked for**: unplayed idle filler is replaced, so a prompt never waits
+  behind idle motion. Idle filler is due below `max(low_water_s, latency + 0.5 s)`; it pauses
+  `failure_backoff_s` after a failure.
+- `player.py`: `TimelinePlayer` (`tick(dt)` is the loop body; the checks drive it on a
+  synthetic clock). Starved, it loops the last segment and reports once.
+- Additive hooks: `Lane.fetch_detailed(refresh=)`, `Fetched.clip`, `retarget.to_bone_transforms`.
+- The recorder is `TimelineBuffer.export(path)` (no separate sink class): the played timeline
+  as one source-convention NPZ, playable with `--clip`.
+
 **Interrupt, precisely.**
 1. The cut is `playhead + safety_frames`, taken when the request goes out.
 2. The unplayed future is dropped only when the new segment **arrives** and the playhead is still before the cut. Until then the old buffer keeps playing, so there is never a gap.
@@ -137,6 +163,41 @@ That is 8 frames: global rotations, root and smoothed root, about 25 KB, as a ba
   - Toggling auto-continue changes every block's chain key (closing or not), so the blocks
     are generated again; switching back is a cache hit.
 
+**As built (milestone 5b, 2026-12-14).** Differences from the plan above:
+
+- The ID is the cache key of the block's *effective* request (prompt + its history/closing
+  digests). It is therefore known only once the block it follows is generated; until then the
+  block shows `#······`. Tiles in "Generated motion" take their ID from the cache file's name
+  and mark chained clips with ↪. The same arrangement again is still a cache hit.
+- Not ready when the block on air ends: the block on air loops (as before), no idle bridge.
+  In auto-continue off that loop is seamless; in auto-continue on it is a wrap of a clip that
+  does not close on itself (the hard cut of v1, now a 1/30 s slerp).
+- The block on air is never generated again; the block after it continues its real end.
+- `SequencerLane` computes every block's target from its place (`_targets`), marks a block
+  READY only when the motion it holds was made for that target, and generates in dependency
+  order (`_take_job`). Changing mode or order needs no explicit invalidation: the targets change.
+
+## 3b. First real run (Spark, 2026-12-14, `tools/chain_offline.py --loop --self-loop`)
+
+4 prompts × 120 new frames, history 8, 33 steps, seed 0, Kimodo-SOMA-RP-v1.1:
+
+| | Chained | Baseline (independent, end to end) |
+|---|---|---|
+| History / closing frames met | 0.000 cm on every segment | – |
+| Window FK (body / fingertips) | 0.000 cm / 6.02 cm (the relaxed-hands offset, expected) | – |
+| Largest joint jump at a seam | 1.3–3.4 cm (8.7 cm at the loop wrap, normal arm swing) | 13–456 cm |
+| Speed ratio at seams | 0.57–1.48 | 11.8–134 |
+| Heading change at seams | 0.10–0.44° | up to 176.7° |
+| Acceleration ratio | 0.6–2.4 (chain), **4.4–5.1** (self-loop entry and wraps) | 24.6–1026 |
+| Time per segment | 1.2 s (128 frames), text encoding 0.10 s (0.73 s on the first call) | 1.2 s |
+
+Positions, speed and heading are continuous: the pops are gone. What remains is a
+**kink**: the velocity changes direction at the seam (acceleration ratio above 2 at one
+chain seam and at every self-loop wrap). Post-processing pins the constrained frames
+exactly, and the first free frame does not quite carry on their motion. Whether this is
+visible, and which joints carry it, is the next measurement. That decides step 7 of the
+brief, a short smoothstep blend of the first new frames toward the history's continuation.
+
 ## 4. Checks (offline, no GPU)
 
 - `procedural_checks.py` §8, the mock:
@@ -148,18 +209,57 @@ That is 8 frames: global rotations, root and smoothed root, about 25 KB, as a ba
   - the cache key includes the history.
 - Contract v2: unpack, refusal of malformed history, and v1 clips still readable.
 - `procedural_checks.py` §9, the integration check. It is skipped when `/health` does not answer: the same 3 prompts, chained and independent, compared by seam metrics; both saved for viewing.
-- `tests\gui_checks.py` check 8: Sequencer invalidation after move, edit and delete; the chain key; the bridge while the next block is generating; the on-air block untouched.
-- Existing: all 57 procedural checks and 52 GUI checks keep passing.
+- `tests\gui_checks.py` check 7 (updated: Continue at the end of the pass, IDs = cached
+  chained clips), 8 (the Queue: chaining, waiting for a regenerated predecessor, re-chain while
+  in flight, Interrupt splice) and 8b (the Sequencer's two loop modes: closing window, block 1
+  from frame N after the wrap, home window, each self-loop without a jump).
+- `procedural_checks.py` 9b: `LoopPlayer`'s seamless hand-over (verified to fail on the old
+  hold-then-jump) and `splice`.
+- As of 2026-12-14: 85 procedural checks and 59 GUI checks, all pass.
 
 ## 5. Milestones, adapted
 
 1. **This document.**
 2. The Spark side: `kimodo_chaining.py`, service `history`, contract v2, `chain_offline.py`. Malte runs the tool on the Spark; Claude reads the output.
-3. Windows: timeline, mock generator, scheduler, `TimelinePlayer`, seam metrics, checks §8.
+3. Windows: timeline, mock generator, scheduler, `TimelinePlayer`, seam metrics, checks §8. **Done 2026-12-14** (procedural check 9).
 4. The real Spark in the loop (through the tunnel), `RecorderSink`, latency measured, check §9.
 5. The existing front ends on the timeline engine: the REPL, the Queue (append/interrupt) and
    the Sequencer (§3); live test in Unreal on `Kai_ProceduralGen` through the existing `Sender`.
 6. Docs: README, CLAUDE.md, `mirroring\README.md` §9, `remote_kimodo_service\README.md`, TODO.md (tuning N, steps, safety margin; limits).
+
+## 5a. As built: milestones 4-6 (2026-12-14, offline)
+
+**The GUI keeps its player.** Instead of moving the GUI onto `TimelinePlayer`, `LoopPlayer`
+became seamless and the GUI's own pieces chain their requests; the REPL uses the milestone-3
+engine. Why: the Queue's and the Sequencer's behaviour (loop, queue editing, mute, held frame,
+restart carrying clips, 52 GUI checks) stayed as it was, and only what a clip is generated
+FROM changed.
+
+- **`LoopPlayer`** (`player.py`): the hand-over between clips slerps from the last frame
+  toward the next clip's frame 0 (or its own frame 0 when it loops) and carries the overshoot
+  time, so a chained clip continues with no held frame. `splice(motion, label, cut_from,
+  at_frame)` ends the clip on air at a frame and puts the new clip next (refused if playback
+  is already there); it hands back the queued clips. `position()` for the cut.
+- **REPL** (`procedural_conductor.py`, the default without `--prompt`/`--bvh`/`--clip`): the
+  milestone-3 scheduler and `TimelinePlayer`. A line appends; `/i <prompt>` interrupts;
+  `/clear`, `/status`, `/health`, `/help`, `/quit`. Idle filler between prompts (`--no-idle`,
+  `--idle-prompt`). `--mock [LATENCY_S]` runs without the Spark, `--demo` plays 4 prompts and
+  an interrupt at 5 s, `--record FILE` writes the played timeline, `--history`,
+  `--margin-frames`. `--plain` is the old REPL (`/list /play /next`), unchanged. At the end it
+  prints the seam report.
+- **Queue** (`gui.py`): every prompt continues the clip before it in play order (`Item.after`;
+  its history = that clip's last N frames). Moving or removing a clip re-chains what follows
+  it: a ready clip whose predecessor changed is taken back and generated again. **Interrupt ⇥**
+  (Shift+Enter) generates from the clip on air and splices it in at `position + latency +
+  margin`; late results are retried with a later cut. Library and file clips are played as
+  they are (not chained).
+- **Sequencer** (`gui_sequencer.py`): §3 "Sequencer", as built above.
+- **Limits, known:** Next in the Queue is still an immediate cut (a slerp over one frame); the
+  Queue's loop of a single clip and library clips are not seamless; "stay in place" pins each
+  clip to its own first frame and therefore breaks the seams (ignored for now, decision 4);
+  toggling auto-continue while a sequence plays gives one ordinary hand-over to the regenerated
+  block; in the CLI an interrupt drops queued user prompts that had not started (they are
+  reported).
 
 ## 6. Decisions (Malte, 2026-12-14)
 

@@ -431,33 +431,72 @@ only (`tests\gui_checks.py` check 7, and as a window with a fake Spark and dry r
 ## 12. Seamless motion queue (2026-12-14)
 
 Plan in `docs\seamless-motion-queue.md`. Milestone 2 (the Spark side) is written and
-passes the offline checks (`procedural_checks.py` 8); it has not run with Kimodo yet.
+passes the offline checks (`procedural_checks.py` 8) and ran with Kimodo on 2026-12-14.
 New: `remote_kimodo_service/kimodo_chaining.py`, `seam_metrics.py`, `tools/chain_offline.py`;
 changed: `kimodo_service.py`, `kimodo_contract.py` (v2), `kimodo_client.py`,
 `fake_kimodo_server.py`. Plain requests keep their cache keys, so the cache stays valid.
+Milestone 3 (Windows, offline only, `procedural_checks.py` 9): new `timeline.py`,
+`segment_generator.py`, `motion_scheduler.py`; `TimelinePlayer` in `player.py`; small additive
+hooks in `procedural_conductor.py` (`Lane`) and `retarget.py`.
+Milestones 4-6 (built 2026-12-14, offline only): the REPL on that engine, the Queue and the
+Sequencer chained, `LoopPlayer` seamless; checks 85 procedural / 59 GUI, all pass.
 
-- [ ] **Commit** these (Claude did not commit), push, then on the Spark, in your SSH session:
-
-```bash
-cd ~/project_kaspar/modules/kai-avatar-animation && git pull
-cd remote_kimodo_service
-# stop the service first if it runs (Ctrl+C): the tool loads its own copy of the model
-venv/bin/python tools/chain_offline.py --loop --self-loop
-#   (no venv yet: ../pipeline-network-osc/venv/bin/python tools/chain_offline.py --loop --self-loop)
-```
-
-  It prints each segment's history / closing error (should be ~0 cm) and a seam table for
-  the chained run vs the independent baseline; everything also lands in
-  `chain_out/<date-time>/report.txt`. Paste the report to Claude. If it stops with a
-  traceback in `kimodo_chaining.py`, paste that: two Kimodo details (the heading tensor's
-  shape, the text-encoder timing wrapper) could only be read from the source, not run.
-- [ ] Optional, to see it: copy `chain_out/<date-time>/chained.npz` and `baseline.npz` to the
-  laptop and play each in Unreal (GUI closed: same ports):
+- [ ] **Pull on the Spark and restart the service** (the chaining needs the current
+  `kimodo_service.py` / `kimodo_chaining.py`), the tunnel as usual, then on the laptop:
 
 ```powershell
-.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --clip chained.npz --loop
+curl.exe -s http://127.0.0.1:9000/health
+```
+
+- [ ] **The REPL, scripted** (Unreal on `Kai_ProceduralGen`): 4 prompts and an interrupt at
+  5 s, then a seam report; the played timeline is saved:
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --demo --record remote_kimodo_service\chain_out\demo.npz
+```
+
+- [ ] **The REPL by hand:** type prompts while it plays; `/i A person jumps` interrupts;
+  `/status` shows the latency estimate. Watch for pops at the seams and for the idle filler:
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor
+```
+
+- [ ] **The GUI, Queue:** several prompts in a row (each continues the last), reorder one
+  (what follows is generated again), then **Interrupt ⇥** (Shift+Enter) mid-clip:
+
+```powershell
+.\venv\Scripts\python.exe gui.py
+```
+
+- [ ] **The GUI, Sequencer:** 3-4 blocks, Play with auto-continue + loop sequence (watch the
+  wrap from the last block to the first); then auto-continue off (each block loops onto
+  itself; Continue at the end of the pass); drag a block while it plays. Leave "stay in
+  place" off: it breaks the seams (decision 4).
+- [ ] Tell Claude what you saw, with the seam report or the `--record` file: N (8), the
+  safety margin (6 frames) and the steps are the knobs.
+
+- [x] Ran on the Spark 2026-12-14 (`chain_out/20261214-182706`): the seams are continuous in
+  position and heading (history/closing met to 0.000 cm); what is left is a small velocity
+  kink (numbers in `docs\seamless-motion-queue.md` §3b).
+- [ ] **Copy the run to the laptop** so Claude can find which joints kink (password prompt),
+  from the module root:
+
+```powershell
+New-Item -ItemType Directory -Force remote_kimodo_service\chain_out | Out-Null
+scp -r etlam@100.83.6.8:~/project_kaspar/modules/kai-avatar-animation/remote_kimodo_service/chain_out/20261214-182706 remote_kimodo_service\chain_out\
+```
+
+- [ ] **Look at it in Unreal** (GUI closed: same ports): the chained run, then the self-loop,
+  which has the strongest kink, then `baseline.npz` for comparison:
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --clip remote_kimodo_service\chain_out\20261214-182706\chained.npz --loop
+```
+
+```powershell
+.\venv\Scripts\python.exe -m procedural_animation.procedural_conductor --clip remote_kimodo_service\chain_out\20261214-182706\selfloop.npz --loop
 ```
 
 - [ ] If you start the service from the Docker files (`kimodo_service-1.py`), say so: only
   `kimodo_service.py` has the change.
-- [ ] Then restart the service as usual (`venv/bin/python kimodo_service.py`).

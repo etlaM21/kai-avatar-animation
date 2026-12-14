@@ -182,15 +182,23 @@ Manny AnimBP, IK Retargeter, `ABP_Face`) is reused untouched.
   `requirements.txt`, the NPZ contract, the adapter, the client, the disk cache and the
   loop player; `procedural_animation/procedural_conductor.py` is the CLI
   (`procedural_conductor_bvh.py` is the frozen Phase 0 copy, BVH only, do not extend).
-  Deliberately plain playback for now (see Procedural CLI); chaining deferred.
+  Plain playback until 2026-12-14; then chaining (see below).
 - GUI front end (2026-10-09, `ae35a1d`): the Prompt tab in `gui.py` drives the
   same pieces as the CLI (one generation thread, the cache, `LoopPlayer`) - see "gui.py".
   Run for real with the Spark and Unreal on 2026-10-13 (Prompt tab); both lanes at once
   with the camera (2026-10-16) is still to be run for real.
 - Sequencer (2026-12-09, Malte): a timeline of prompts in the Prompt tab, generated in
   the background in timeline order and played in order on the same `LoopPlayer`, plain
-  hard cuts (transitions are a later architectural step). Offline only so far: checked
-  with a fake Spark and as a window; not yet with the real Spark and Unreal.
+  hard cuts until 2026-12-14. Offline only so far: checked with a fake Spark and as a
+  window; not yet with the real Spark and Unreal.
+- **Seamless chaining (2026-12-14, `docs\seamless-motion-queue.md`):** a clip continues the
+  one before it - its last 8 frames are constraints on the next single-prompt Kimodo call
+  (contract v2 `history`/`closing`, `kimodo_chaining.py` on the Spark; never `multi_prompt`).
+  Ran on the Spark offline (`tools/chain_offline.py`, seams met to 0.000 cm). On Windows:
+  the REPL runs on the timeline engine (`timeline.py`, `motion_scheduler.py`,
+  `segment_generator.py`, `TimelinePlayer`); the Queue and the Sequencer stay on `LoopPlayer`,
+  which now hands over seamlessly and can `splice`, and chain their requests. Offline
+  only (mock / fake Spark); the run with the real Spark and Unreal is open (`TODO.md` §12).
 - ARDY streaming, the mixer with the webcam lane, and ARDY-SOMA are later
   (`procedural-animation.md` §6).
 
@@ -334,16 +342,23 @@ for both. As built:
 - `--prompt "..." [--seconds N] [--steps N] [--seed N|random]`: one-shot. Generate (or
   take from the cache), retarget, play once into Unreal, exit (`--loop` keeps looping).
   Exit code 3 if the Spark is unreachable and the clip is not cached, 2 on other errors.
-- No source flag: REPL. A typed prompt goes to a single **background generation
+- No source flag: the **seamless REPL** (2026-12-14): `MotionScheduler` + `TimelinePlayer`.
+  A line appends a prompt that continues the motion; `/i <prompt>` interrupts a safe
+  distance ahead of playback (latency estimate + `--margin-frames`); idle filler between
+  prompts (`--no-idle`, `--idle-prompt`); `/clear /status /health /help /quit`.
+  `--mock [LATENCY_S]` (no Spark), `--demo` (4 prompts + an interrupt, then the seam
+  report), `--record FILE` (the played timeline as one NPZ, plays with `--clip`), `--history N`.
+- `--plain`: the old REPL, unchanged. A typed prompt goes to a single **background generation
   thread** (one request in flight at a time, FIFO) while input stays responsive.
   Commands: `/list`, `/play N`, `/next`, `/status`, `/health`, `/help`, `/quit`.
 - `--bvh <file>` (either Kimodo BVH convention) and `--clip <cached.npz>` work fully
   offline.
 - Threads: main = REPL input; `generation` = cache → HTTP → validate → retarget → cache
   write → player queue; `LoopPlayer` = the 60 Hz send loop, nothing else.
-- **Playback v1 (Malte, 2026-10-07): plain.** Clips play exactly as retargeted. The
-  current clip loops; a queued clip takes over when the current pass ends (hard cut;
-  `/next` cuts at once). **No re-centring, heading alignment, crossfade, stage box or
+- **Playback v1 (Malte, 2026-10-07): plain** (`--plain`, one-shot, library clips). Clips
+  play exactly as retargeted. The current clip loops; a queued clip takes over when the
+  current pass ends (since 2026-12-14 a slerped hand-over toward its frame 0: seamless
+  for a chained clip; `/next` cuts at once). **No re-centring, heading alignment, crossfade, stage box or
   idle loop yet** - a new clip may start elsewhere, facing elsewhere. Get the base system
   proven first; those layers come later (crossfade ~0.3 s per-bone slerp, idle loop).
   One exception, approved 2026-10-09: the GUI's **"stay in place"** option (off by
@@ -615,10 +630,13 @@ continuity and stage box wait for those features (deferred, see Procedural CLI).
    Kimodo clip `tests\fixtures\kimodo_real_turn_around_2s.npz` must pass the FK
    self-check and the bone-direction truth (float32 tolerance 0.01°, measured 0.0003°).
 
-Current state (2026-12-14): 69 checks, all pass, over all 243 BVH clips plus the real
-fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in 6) and
+Current state (2026-12-14): 85 checks, all pass, over all 243 BVH clips plus the real
+fixture, including the two GUI hooks (`clear_pending` in 5b, `fetch_detailed` in 6),
 check 8, chaining (contract v2 keys and windows, `generate_segment` on a stub model, seam
-metrics).
+metrics), and check 9, the seamless queue on Windows (timeline, mock generator, scheduler
+append/interrupt/late arrival/idle/failure, `TimelinePlayer` across seams, starved and muted,
+threads end to end, a chained clip through the fake server cached), and 9b, `LoopPlayer`'s
+seamless hand-over (fails on the old hold-then-jump) and `splice`.
 
 ### GUI: both lanes
 
@@ -652,9 +670,15 @@ the mute that holds the last frame:
    Continue, which cuts at once; a next block not ready - the current one loops, no gap
    in the packets; a failed block is skipped; the end of a non-looping sequence holds
    once; nothing is requested outside a session; the Queue taking over; JSON round trip
-   and refusals; a block's ID equals its cached clip's.
+   and refusals; a block's ID equals its cached (chained) clip's; Continue at the end of the
+   pass.
+8. **The Queue, seamless:** a prompt continues the clip before it; one whose predecessor is
+   generated again waits for it; re-chained while in flight → generated again; Interrupt
+   splices ahead of playback and hands the queued clip back. **8b**, the Sequencer's loops:
+   the last block closes on block 1, which resumes from frame N; auto-continue off: every
+   block starts and ends on block 1's home window and loops onto itself without a jump.
 
-Current state (2026-12-09): 52 checks, all pass. Checks 1-3 were verified to fail
+Current state (2026-12-14): 59 checks, all pass. Checks 1-3 were verified to fail
 when the held frame or the face mute is broken; the Continue check failed on the first
 version of the Sequencer (the next tick took the block back before the player saw it).
 
@@ -731,20 +755,31 @@ prompts on the same player, cache, `Lane` and Spark settings as the Queue:
 
 - **Timeline:** one track, left to right, horizontal scroll; blocks packed end to end
   (no gaps), width = length (max 10 s), titled by the prompt, with an ID `#xxxxxx` = the
-  first 6 hex of the cache key (the same clip has the same ID everywhere, in every
-  session; it is also the end of the cache file's name). Drag to reorder; Delete removes;
+  first 6 hex of the cache key of the block's **chained** request (since 2026-12-14: the
+  same prompt behind another block is another motion, so another ID; `#······` until the
+  block it follows is generated; it is also the end of the cache file's name). Drag to reorder; Delete removes;
   double-click edits (a changed block is generated again); right-click: play from here,
   edit, retry, delete.
-- **Transport:** Play, Continue (cuts at once), Stop. *Auto-continue* (on: the next block
-  at the end of the current pass; off: the current block loops until Continue). *Loop
+- **Transport:** Play, Continue (at the end of the current pass, the seamless point), Stop.
+  *Auto-continue* (on: the next block at the end of the current pass; off: the current block
+  loops until Continue). *Loop
   sequence* (on: first after last; off: the last block plays once, then one present=0).
   Save / Load JSON (`"format": "kai-sequence"`, version 1: the blocks' requests and these
   settings, no motion data; default folder `assets\kimodo\sequences\`).
 - **New block:** prompt + duration; Send appends a block and **generates nothing**.
   Advanced (collapsed): steps, seed (+ random, drawn at Send so a saved sequence repeats
   exactly), stay in place (from the next block on).
-- **Generated motion:** every cache clip as a tile with its ID (newest first, filter);
-  drag one into the timeline, double-click appends - it arrives as a cache hit.
+- **Generated motion:** every cache clip as a tile with its ID from the file name, ↪ for a
+  chained clip (newest first, filter); drag one into the timeline, double-click appends -
+  its prompt is generated for its new place (a cache hit at position 1 or behind the block
+  it was made after).
+- **Seamless (2026-12-14):** auto-continue on: block 1 plain, each next block continues
+  the one before; with loop sequence the last block also ends on block 1's first N frames
+  and block 1 plays from frame N after the wrap. Auto-continue off (or one looping block):
+  block 1 is generated plainly once as the "home"; every block starts and ends on its
+  first N frames, so each loops onto itself and Continue is seamless. A block is ready only
+  if made for its current place (`_targets`), so a move, edit, delete or mode change
+  regenerates what follows, in order; the block on air is never replaced.
 - **Generation:** only while a sequence runs (Play .. Stop/end). Play generates the first
   block and plays it; one thread (`sequencer-generation`) generates the rest in timeline
   order from the block on air, then the ones before it, one request at a time. A
@@ -753,7 +788,7 @@ prompts on the same player, cache, `Lane` and Spark settings as the Queue:
 - **Never a frozen pose:** if the next block is not ready, the one on air loops until it
   is. `SequencerLane` keeps at most one clip in the player's queue (via
   `ProceduralLane.rearrange`) and learns what is on air from the player's `on_start`
-  event, never by assumption. Continue sends `skip()` once per request.
+  event, never by assumption.
 - **One player, the last one used wins:** Play here = Stop playback for the Queue (player
   restart, new epoch); a clip queued in the Queue ends the sequence (`release()`), its
   block on air loops until that clip takes over; Stop playback in the Queue stops the
@@ -968,8 +1003,6 @@ and remove what is done.
 - **Mixer with the webcam lane (Phase 3).** Proxy that blends the conductor's packets
   with the generated pose per body region ("AI body, webcam face and hands").
 - **ARDY-SOMA (Phase 4).** Unreleased; reuses the Kimodo SOMA table when it ships.
-- **Chaining.** `first_frame` full-body keyframe constraint so consecutive clips need
-  no crossfade.
 - **Distortion layer.** The tracking artefacts (dead head, twisted fingers) are wanted
   as *art-directable* effects. Decision: keep the solver clean, add distortion
   downstream: geometric distortions in Unreal (Control Rig node or Transform (Modify)

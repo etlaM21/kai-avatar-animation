@@ -111,13 +111,17 @@ Inline options, anywhere in a prompt:
 | `/seed 7`, `/seed random` | seed (default 0, so the same prompt is an instant cache hit) |
 | `/t 4` | 4 seconds (default 9, max 10) |
 
-REPL commands: `/list`, `/play N` (a cached clip, offline), `/next` (cut now instead of
-at the end of the pass), `/status`, `/health`, `/help`, `/quit`.
+**The REPL is seamless (2026-12-14).** Each prompt continues the motion before it (the
+last 8 frames are a constraint on the next Kimodo call), so there are no cuts. A line
+appends; `/i <prompt>` interrupts what plays a safe distance ahead; `/clear`, `/status`,
+`/health`, `/help`, `/quit`. Between prompts an idle prompt keeps the character moving
+(`--no-idle` turns it off). Without the Spark: `--mock`. A scripted test: `--demo`;
+`--record out.npz` saves what was played (play it back with `--clip`). Design and limits:
+`docs\seamless-motion-queue.md`.
 
-**Playback v1 is deliberately plain.** The current clip loops; a new clip takes over
-when the current pass ends, as a hard cut. Clips play exactly as generated: a new one
-may start somewhere else and facing elsewhere. Re-centring, crossfade and an idle loop
-come later.
+`--plain` is the old REPL, unchanged: `/list`, `/play N` (a cached clip, offline), `/next`
+(cut now), `/status`, `/health`, `/help`, `/quit`; the current clip loops, a new one takes
+over at the end of the pass.
 
 ## When something is off
 

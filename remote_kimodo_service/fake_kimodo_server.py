@@ -54,6 +54,8 @@ class FakeKimodo:
         self.delay_s = delay_s
         self.library = library if library is not None else sorted(p for d in CLIP_DIRS for p in d.glob("*.bvh"))
         self.requests = 0
+        self._mock = None                 # the chaining stand-in, made on first use
+        self.fail_prompts: set[str] = set()   # these prompts answer 500, whatever the mode
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -87,14 +89,20 @@ class FakeKimodo:
                     return
                 if fake.mode == "slow":
                     time.sleep(fake.delay_s or 30.0)
-                if fake.mode == "error":
+                if fake.mode == "error" or body.get("prompt") in fake.fail_prompts:
                     self._json(500, {"detail": "generation failed: RuntimeError: CUDA out of memory"})
                     return
-                if body.get("history") or body.get("closing"):
-                    # Chaining stand-in comes with the mock generator (milestone 3).
-                    self._json(501, {"detail": "the fake server does not chain (history/closing)"})
-                    return
-                if fake.mode == "garbage":
+                if fake.mode != "garbage" and (body.get("history") or body.get("closing")):
+                    # Chained: the mock generator continues the history (segment_generator.py).
+                    try:
+                        t0 = time.time()
+                        time.sleep(fake.delay_s)
+                        data = fake.make_chained(body)
+                        gen_s = time.time() - t0
+                    except (contract.ContractError, ValueError) as e:
+                        self._json(422, {"detail": str(e)})
+                        return
+                elif fake.mode == "garbage":
                     data = b"PK\x03\x04 this is not an npz"
                 else:
                     t0 = time.time()
@@ -118,6 +126,18 @@ class FakeKimodo:
         self.url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
+    def make_chained(self, body: dict) -> bytes:
+        from .segment_generator import MockSegmentGenerator      # lazy: loads the skeleton
+        if self._mock is None:
+            from procedural_animation.source_skeletons import load_soma77
+            self._mock = MockSegmentGenerator(source=load_soma77(), library=self.library[:6])
+        req = contract.GenerationRequest(
+            prompt=body["prompt"], seed=int(body.get("seed", 0)), num_frames=int(body["num_frames"]),
+            steps=int(body.get("steps", contract.DEFAULT_STEPS)), model=body.get("model", contract.DEFAULT_MODEL),
+            history=contract.MotionWindow.from_b64(body["history"]) if body.get("history") else None,
+            closing=contract.MotionWindow.from_b64(body["closing"]) if body.get("closing") else None)
+        return contract.pack(self._mock.make_clip(req))
+
     def make(self, body: dict) -> bytes:
         h = int(hashlib.sha256(body["prompt"].encode()).hexdigest(), 16)
         path = self.library[h % len(self.library)]
@@ -130,6 +150,10 @@ class FakeKimodo:
         clip.root_positions = clip.root_positions[:frames]
         clip.posed_joints = clip.posed_joints[:frames]
         clip.foot_contacts = clip.foot_contacts[:frames]
+        # The real service sends it since contract v2; without it a clip cannot be continued.
+        # (Kimodo's is the ADMM-smoothed root; the raw root stands in. A native-convention
+        # file continued by make_chained is not meaningful motion - the fake is for flow tests.)
+        clip.smooth_root_pos = clip.root_positions.copy()
         return contract.pack(clip)
 
     def __enter__(self) -> "FakeKimodo":

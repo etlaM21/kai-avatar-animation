@@ -48,6 +48,7 @@ found in mirroring/ wherever you start it from):
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import queue
 import sys
@@ -385,12 +386,26 @@ class Item:
     held: bool = False                  # played with "stay in place"
     motion: RetargetedMotion | None = None   # the copy handed to the player; freed in history
     cancelled: bool = False             # set on the main thread, read by the worker
+    # Seamless queue (2026-12-14): a request is generated to continue the item before it in
+    # play order. `after` is that item (main thread writes it; the worker reads it), `clip`
+    # the raw Kimodo frames (the worker writes it; the next item's history is cut from it),
+    # `delivered` whether this clip is in the player (or played). `interrupt`: cut into the
+    # clip on air instead of following the queue.
+    after: "Item | None" = None
+    clip: contract.KimodoClip | None = None
+    delivered: bool = False
+    interrupt: bool = False
+    chained: bool = False               # generated with a history (shown in the details)
 
     def advance(self, state: str) -> bool:
         if _STATE_RANK[state] < _STATE_RANK[self.state]:
             return False
         self.state = state
         return True
+
+    def back_to_waiting(self) -> None:
+        """Its predecessor changed: it has to be generated again (the one way back)."""
+        self.state, self.note, self.delivered, self.motion, self.error = WAITING, "", False, None, ""
 
 
 def _ordinal(n: int) -> str:
@@ -555,6 +570,14 @@ class ProceduralLane:
             self.player.enqueue(motion, label)
             return True
 
+    def splice(self, epoch: int, motion: RetargetedMotion, label: str, cut_from: Clip,
+               at_frame: int) -> tuple[bool, list[Clip]]:
+        """Interrupt, from the generation thread: LoopPlayer.splice if the session is current."""
+        with self.lock:
+            if self.busy or self.player is None or epoch != self.epoch:
+                return False, []
+            return self.player.splice(motion, label, cut_from, at_frame)
+
     def rearrange(self, arrange: Callable[[list[Clip]], list[Clip]]) -> None:
         """Remove / reorder clips already handed to the player (LoopPlayer.clear_pending,
         then enqueue the result). If a pass ends in the instant between the two, the
@@ -577,40 +600,109 @@ class ProceduralLane:
 
 class GenerationWorker:
     """procedural_conductor's `generation` thread, for the GUI: ONE request in flight,
-    FIFO. cache -> HTTP -> validate -> retarget -> cache write (all inside
-    Lane.fetch_detailed) -> ProceduralLane.deliver. Every outcome is posted as an event;
-    nothing here ever raises out of the thread or touches Tk."""
+    FIFO (an Interrupt goes first). cache -> HTTP -> validate -> retarget -> cache write
+    (all inside Lane.fetch_detailed) -> ProceduralLane.deliver. Every outcome is posted as
+    an event; nothing here ever raises out of the thread or touches Tk.
+
+    Seamless (2026-12-14): a request continues its item's `after` - history = the last N
+    frames of that item's clip - and is delivered only behind it: if the predecessor has
+    not been delivered yet (it is being generated again), the item waits its turn again;
+    if the main thread re-chained the item while it was generating, it posts "rechain"
+    instead of delivering. An Interrupt cuts the clip on air at
+        cut = its current frame + 1 + ceil(latency estimate x fps x speed) + MARGIN_FRAMES
+    with the history = the N frames before the cut; LoopPlayer.splice refuses it if
+    playback reached the cut meanwhile, and it is generated again with a later cut."""
+
+    MARGIN_FRAMES = 6
+    MAX_INTERRUPT_ATTEMPTS = 4
 
     def __init__(self, get_lane: Callable[[], Lane], procedural: ProceduralLane,
-                 post: Callable[[str, object], None], stay_in_place: Callable[[], bool]) -> None:
+                 post: Callable[[str, object], None], stay_in_place: Callable[[], bool],
+                 history_frames: int = contract.DEFAULT_HISTORY_FRAMES) -> None:
         self.get_lane = get_lane
         self.procedural = procedural
         self.post = post
         self.stay_in_place = stay_in_place
-        self._jobs: queue.Queue[Item | None] = queue.Queue()
+        self.history_frames = history_frames
+        self.latency_s = 3.0                   # moving average of fresh generations (Spark + link)
+        # id(motion handed to the player) -> its raw clip: what an Interrupt cuts the history from.
+        self.sources: dict[int, contract.KimodoClip] = {}
+        self._jobs: deque[Item | None] = deque()
+        self._cv = threading.Condition()
         self._thread = threading.Thread(target=self._run, name="generation", daemon=True)
         self._thread.start()
 
-    def submit(self, item: Item) -> None:
-        self._jobs.put(item)
+    def submit(self, item: Item, urgent: bool = False) -> None:
+        with self._cv:
+            if urgent:
+                self._jobs.appendleft(item)
+            else:
+                self._jobs.append(item)
+            self._cv.notify()
 
     def _run(self) -> None:
         while True:
-            item = self._jobs.get()
+            with self._cv:
+                while not self._jobs:
+                    self._cv.wait()
+                item = self._jobs.popleft()
             if item is None:
                 return
+            if self._waits(item):
+                # Its predecessor is being generated again: behind it in the line. Only
+                # waiting items left would spin, hence the short pause.
+                with self._cv:
+                    self._jobs.append(item)
+                    only_waiting = all(j is not None and self._waits(j) for j in self._jobs)
+                if only_waiting:
+                    time.sleep(0.05)
+                continue
             self._process(item)
 
+    @staticmethod
+    def _waits(item: Item) -> bool:
+        p = item.after
+        return (item.request is not None and not item.interrupt and not item.cancelled
+                and p is not None and not p.delivered and p.state in (WAITING, GENERATING))
+
+    def _history(self, item: Item) -> contract.MotionWindow | None:
+        p = item.after
+        if p is None or not p.delivered or p.clip is None or p.clip.smooth_root_pos is None:
+            return None              # nothing before it, a file, or a contract-v1 clip: plain
+        n = min(self.history_frames, p.clip.num_frames)
+        return contract.MotionWindow.tail(p.clip, n)
+
+    def _fetch(self, lane: Lane, req: contract.GenerationRequest):
+        fetched = lane.fetch_detailed(req)
+        if fetched.clip is not None and fetched.clip.smooth_root_pos is None:
+            fetched = lane.fetch_detailed(req, refresh=True)     # v1 cache file: cannot be continued
+        if fetched.result is not None and not fetched.result.server_cache:
+            self.latency_s = 0.5 * self.latency_s + 0.5 * fetched.result.total_s
+        return fetched
+
     def _process(self, item: Item) -> None:
+        if item.request is not None and item.delivered:
+            return               # in the line twice (re-chained, then queued again): done already
         if item.cancelled or item.epoch != self.procedural.epoch:
             self.post("cancelled", item.id)
             return
         self.post("generating", (item.id, time.perf_counter()))
         lane = self.get_lane()
+        pred = item.after
+        clip = None
         try:
+            if item.request is not None and item.interrupt:
+                self._interrupt(lane, item)
+                return
             if item.request is not None:
-                fetched = lane.fetch_detailed(item.request)
-                motion, timing = fetched.motion, timing_from_fetched(fetched)
+                history = self._history(item)
+                req = item.request
+                if history is not None:
+                    room = contract.MAX_TOTAL_FRAMES - history.num_frames
+                    req = dataclasses.replace(req, num_frames=min(req.num_frames, room)).chained(history)
+                fetched = self._fetch(lane, req)
+                motion, timing, clip = fetched.motion, timing_from_fetched(fetched), fetched.clip
+                timing["chained"] = history is not None
             elif item.file.suffix.lower() == ".bvh":
                 motion, timing = load_bvh_motion(item.file, lane.retargeter), dict(source="file")
             else:  # a cached NPZ from the Library, or one picked by hand
@@ -628,11 +720,71 @@ class GenerationWorker:
         except Exception as e:  # noqa: BLE001 - one line in the GUI, never a dead worker
             self.post("failed", (item.id, f"{type(e).__name__}: {e}"))
             return
+        item.clip = clip
+        if item.request is not None and (item.after is not pred or (pred is not None and not pred.delivered)):
+            # Re-chained while it was generating: what it continues is not what precedes it
+            # any more. Generated again (the clip is in the cache).
+            self.post("rechain", item.id)
+            return
         if self.stay_in_place():
             motion = held_in_place(motion)
             timing["held"] = True
         delivered = not item.cancelled and self.procedural.deliver(item.epoch, motion, item.title)
+        if delivered:
+            item.delivered = True
+            if clip is not None:
+                self.sources[id(motion)] = clip
         self.post("fetched", (item.id, motion, timing, delivered))
+
+    def _interrupt(self, lane: Lane, item: Item) -> None:
+        """Generate a clip that continues the clip on air from a cut a safe distance ahead,
+        and splice it in there. Raises like _process's fetches."""
+        for _attempt in range(self.MAX_INTERRUPT_ATTEMPTS):
+            player = self.procedural.player
+            cur, pos = player.position() if player is not None else (None, 0.0)
+            src = self.sources.get(id(cur.motion)) if cur is not None else None
+            req, cut = item.request, None
+            if src is not None and src.smooth_root_pos is not None and src.num_frames == cur.motion.num_frames:
+                speed = player.speed if player is not None else 1.0
+                safety = math.ceil(self.latency_s * src.fps * speed) + self.MARGIN_FRAMES
+                cut = min(math.floor(pos) + 1 + safety, src.num_frames)
+                n = min(self.history_frames, cut)
+                history = contract.MotionWindow.from_clip(src, cut - n, n)
+                room = contract.MAX_TOTAL_FRAMES - n
+                req = dataclasses.replace(req, num_frames=min(req.num_frames, room)).chained(history)
+            t0 = time.perf_counter()
+            fetched = self._fetch(lane, req)
+            motion, timing = fetched.motion, timing_from_fetched(fetched)
+            timing["chained"] = cut is not None
+            item.clip = fetched.clip
+            if self.stay_in_place():
+                motion = held_in_place(motion)
+                timing["held"] = True
+            if item.cancelled:
+                self.post("fetched", (item.id, motion, timing, False))
+                return
+            if cut is None:
+                # Nothing generated on air to continue (empty, a file, a v1 clip): it plays
+                # next, after the current pass, with the queue behind it re-chained.
+                ok, drained = (self.procedural.splice(item.epoch, motion, item.title, cur, cur.frames())
+                               if cur is not None else (self.procedural.deliver(item.epoch, motion, item.title), []))
+            else:
+                ok, drained = self.procedural.splice(item.epoch, motion, item.title, cur, cut)
+            if ok:
+                item.delivered = True
+                if item.clip is not None:
+                    self.sources[id(motion)] = item.clip
+                self.post("fetched", (item.id, motion, timing, True))
+                self.post("spliced", (item.id, [id(c.motion) for c in drained], cut))
+                return
+            if item.epoch != self.procedural.epoch:
+                self.post("fetched", (item.id, motion, timing, False))
+                return
+            # Late: playback reached the cut (or another clip went on air) while it was
+            # generated. Raise the estimate and cut again, further on.
+            self.latency_s = max(self.latency_s, time.perf_counter() - t0) * 1.25
+        self.post("failed", (item.id, f"interrupt: playback kept overtaking the cut "
+                                      f"({self.MAX_INTERRUPT_ATTEMPTS} tries)"))
 
 
 class HealthPoller:
@@ -1438,10 +1590,14 @@ class App:
         entry.pack(side="left", fill="x", expand=True, ipady=3)
         entry.bind("<Return>", lambda _e: self._on_submit_prompt())
         self.prompt_entry = entry
+        entry.bind("<Shift-Return>", lambda _e: self._on_interrupt_prompt())
         self.generate_btn = ttk.Button(entry_row, text="Generate", style="Accent.TButton",
                                        command=self._on_submit_prompt)
         self.generate_btn.pack(side="left", padx=(6, 0))
-        self.prompt_msg = ttk.Label(left, text="inline options work too: /s 25  /t 4  /seed 7  /seed random",
+        self.interrupt_btn = ttk.Button(entry_row, text="Interrupt ⇥", command=self._on_interrupt_prompt)
+        self.interrupt_btn.pack(side="left", padx=(6, 0))
+        self.prompt_msg = ttk.Label(left, text="seamless: each prompt continues the one before it · "
+                                               "Shift+Enter interrupts · /s 25  /t 4  /seed 7  /seed random",
                                     style="Dim.TLabel")
         self.prompt_msg.grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 6))
 
@@ -1876,9 +2032,46 @@ class App:
         # here ends a running sequence; its block on air loops until this clip takes over.
         if self.sequencer.release():
             self.seq_view.message("the Queue took the player over: the sequence stopped")
-        self.queue_ids.append(item.id)
-        self.worker.submit(item)
+        if item.interrupt:
+            self.queue_ids.insert(0, item.id)
+        else:
+            order = self._play_order()
+            item.after = self.items[order[-1]] if order else None
+            self.queue_ids.append(item.id)
+        self.worker.submit(item, urgent=item.interrupt)
+        if item.interrupt:
+            self._rechain()
         self._refresh_prompt_views()
+
+    def _play_order(self) -> list[int]:
+        """The clip on air, then the queue: what plays after what."""
+        return ([self.playing_id] if self.playing_id is not None else []) + list(self.queue_ids)
+
+    def _rechain(self) -> None:
+        """Seamless queue: every request continues the item before it in play order. After
+        a reorder, a removal, a failure or an Interrupt, an item whose predecessor changed is
+        generated again (a cache hit if that order existed before): waiting - it just reads
+        the new predecessor when its turn comes; generating - the worker notices and posts
+        "rechain"; ready - taken out of the player and queued again. Not when its new
+        predecessor is an Interrupt still generating: the Interrupt's splice takes it out of
+        the player itself, and until then it keeps the current clip from looping."""
+        order = self._play_order()
+        drop: set[int] = set()
+        for k, i in enumerate(order):
+            item = self.items[i]
+            if i == self.playing_id or item.request is None or item.interrupt:
+                continue
+            want = self.items[order[k - 1]] if k > 0 else None
+            if item.after is want:
+                continue
+            item.after = want
+            if item.state == READY and not (want is not None and want.interrupt and not want.delivered):
+                if item.motion is not None:
+                    drop.add(id(item.motion))
+                item.back_to_waiting()
+                self.worker.submit(item)
+        if drop:
+            self._sync_player_queue(drop)
 
     @staticmethod
     def _request_details(req: contract.GenerationRequest) -> str:
@@ -1898,6 +2091,27 @@ class App:
         self._enqueue_item(self._new_item(req.prompt, request=req, details=self._request_details(req)))
         self.prompt_msg.configure(text=f"→ {req.prompt!r} seed {req.seed}, {req.num_frames} frames, "
                                        f"{req.steps} steps", foreground=FG_DIM)
+        self.prompt_var.set("")
+
+    def _on_interrupt_prompt(self) -> None:
+        """Interrupt: the prompt cuts into the clip on air as soon as the safety margin
+        allows, continuing it seamlessly; the queue follows it (generated again)."""
+        line = self.prompt_var.get().strip()
+        if not line:
+            return
+        try:
+            seed = "random" if self.seed_random_var.get() else int(self.seed_var.get())
+            req = parse_prompt(line, float(self.seconds_var.get()), int(self.steps_var.get()), seed,
+                               self.model_var.get().strip())
+        except (ValueError, tk.TclError) as e:
+            self.prompt_msg.configure(text=f"✗ {e}", foreground=ERROR)
+            return
+        self._enqueue_item(self._new_item(req.prompt, request=req, interrupt=True,
+                                          details="interrupt · " + self._request_details(req)))
+        safety = math.ceil(self.worker.latency_s * contract.KIMODO_FPS) + self.worker.MARGIN_FRAMES
+        self.prompt_msg.configure(text=f"⇥ interrupt {req.prompt!r}: cuts in about "
+                                       f"{safety / contract.KIMODO_FPS:.1f} s ahead of playback",
+                                  foreground=FG_DIM)
         self.prompt_var.set("")
 
     def _on_seed_random(self) -> None:
@@ -1939,6 +2153,7 @@ class App:
         rest = [i for i in self.queue_ids if self.items[i].state != READY]
         self.queue_ids = ready + rest
         self._sync_player_queue()
+        self._rechain()          # the moved items follow something else now: generated again
         self._refresh_prompt_views()
 
     def _on_remove(self) -> None:
@@ -1968,6 +2183,7 @@ class App:
             else:   # generating: stays listed until it lands, then goes to history
                 item.note = "removed - finishes into cache"
         self._sync_player_queue(drop)
+        self._rechain()
         self._refresh_prompt_views()
 
     def _sync_player_queue(self, drop: set[int] = frozenset()) -> None:
@@ -2207,13 +2423,41 @@ class App:
             item.error = message
             item.advance(FAILED)
             self._to_history(item_id)
+            self._rechain()
         elif kind == "cancelled":
             item = self.items[payload]
             item.advance(CANCELLED)
             self._to_history(payload)
+            self._rechain()
+        elif kind == "rechain":
+            # Generated against a predecessor that changed meanwhile: again, behind the new one.
+            item = self.items[payload]
+            if item.id in self.queue_ids and not item.cancelled:
+                item.back_to_waiting()
+                self.worker.submit(item)
+        elif kind == "spliced":
+            # An Interrupt went in: the clips that were queued in the player followed the old
+            # end and were taken out; they follow the Interrupt now.
+            item_id, drained, cut = payload
+            item = self.items[item_id]
+            if item.id in self.queue_ids:
+                self.queue_ids.remove(item.id)
+                self.queue_ids.insert(0, item.id)
+            for i in list(self.queue_ids):
+                other = self.items[i]
+                if other.motion is not None and id(other.motion) in drained:
+                    other.back_to_waiting()
+            self._rechain()
+            for i in self.queue_ids:
+                other = self.items[i]
+                if other.state == WAITING and other.request is not None and not other.interrupt:
+                    self.worker.submit(other)
+            self.prompt_msg.configure(text=f"⇥ {item.title!r} spliced in"
+                                           f"{f' at frame {cut}' if cut is not None else ' after this pass'}",
+                                      foreground=FG_DIM)
         elif kind == "seq_fetched":
-            uid, version, motion, info = payload
-            self.sequencer.on_fetched(uid, version, motion, info)
+            info = payload[3]
+            self.sequencer.on_fetched(*payload)
             if info.get("source") in ("spark", "server cache"):
                 self._refresh_library()
         elif kind == "seq_failed":

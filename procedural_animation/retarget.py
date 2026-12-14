@@ -117,6 +117,24 @@ class RetargetedMotion:
 _FINGER_OFFSET = {name: off for name, _p, _r, off in FINGER_CHAIN}
 
 
+def blend_frames(a: RetargetedMotion, i: int, b: RetargetedMotion, j: int, w: float) -> tuple[list[BoneTransform], R]:
+    """Frame i of `a` slerped towards frame j of `b` by w (0..1): the same interpolation as
+    RetargetedMotion.sample, across two clips. The player uses it between the last frame
+    of one clip and the first of the next, which a chained clip continues."""
+    ri, rj = R.from_quat(a.local_quats[i]), R.from_quat(b.local_quats[j])
+    rot = ri * R.from_rotvec((ri.inv() * rj).as_rotvec() * w)
+    pos = a.pelvis_pos[i] * (1.0 - w) + b.pelvis_pos[j] * w
+    hi, hj = a.head_rotation[i], b.head_rotation[j]
+    head = hi * R.from_rotvec((hi.inv() * hj).as_rotvec() * w)
+    return _to_bone_transforms(rot.as_quat(), pos), head
+
+
+def to_bone_transforms(quats: np.ndarray, pelvis_pos: np.ndarray) -> list[BoneTransform]:
+    """One frame's (60, 4) local quats + pelvis (cm) as the 60 BoneTransforms of a packet.
+    Public for the timeline player, which samples frames across segments itself."""
+    return _to_bone_transforms(quats, pelvis_pos)
+
+
 def _to_bone_transforms(quats: np.ndarray, pelvis_pos: np.ndarray) -> list[BoneTransform]:
     out: list[BoneTransform] = []
     for k, name in enumerate(STREAMED_BONES):

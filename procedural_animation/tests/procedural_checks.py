@@ -43,6 +43,12 @@ Remote Kimodo lane (CLAUDE.md, procedural tests 6-7), no Spark needed:
    cannot be continued. kimodo_chaining.generate_segment with a stub backend: the history
    is moved to the origin and back, the closing window lands on the last frames, the
    overlap is dropped. seam_metrics: a continuous cut is not flagged, a 30 cm jump is.
+9. Seamless queue, Windows side (timeline, MockSegmentGenerator, MotionScheduler,
+   TimelinePlayer), no Spark: segments continue the timeline (each history = the frames
+   before its cut); append, interrupt with a late arrival, idle filler replaced by a prompt,
+   a failure; the player slerps across seams, loops the last segment when starved, mutes
+   with one held frame; threads end to end; a chained clip through the fake server is
+   cached like any other.
 
 Ground truth is deliberately independent of retarget.py: Manny positions come
 from an Unreal-style FK written here over the streamed BoneTransforms (rotators
@@ -86,6 +92,10 @@ from remote_kimodo_service.kimodo_client import GenerationFailed, KimodoClient, 
 from remote_kimodo_service.kimodo_contract import ContractError, GenerationRequest  # noqa: E402
 from remote_kimodo_service.player import LoopPlayer, Sender  # noqa: E402
 from remote_kimodo_service import kimodo_chaining, seam_metrics  # noqa: E402
+from remote_kimodo_service.motion_scheduler import MotionQueueConfig, MotionScheduler  # noqa: E402
+from remote_kimodo_service.player import TimelinePlayer  # noqa: E402
+from remote_kimodo_service.segment_generator import MockSegmentGenerator, SparkSegmentGenerator  # noqa: E402
+from remote_kimodo_service.timeline import TimelineBuffer  # noqa: E402
 
 CLIP_DIRS = [MODULE_ROOT / "assets" / "kimodo" / "clips" / "editor-gen",
              MODULE_ROOT / "assets" / "kimodo" / "clips" / "kimodo-gen"]
@@ -868,6 +878,297 @@ def check_chaining(paths: list[Path], rep: Report) -> None:
               f"a 30 cm jump is (max jump {pop[0].max_jump_cm:.1f} cm)")
 
 
+# ---------------------------------------------------------------------------
+# 9. Seamless queue (Windows side)
+# ---------------------------------------------------------------------------
+
+def _seam_jumps_cm(clip, seams: list[int]) -> list[float]:
+    names = clip.bone_order_names
+    st = seam_metrics.seam_stats(clip.posed_joints, clip.root_positions, seams,
+                                 names.index("RightLeg"), names.index("LeftLeg"))
+    return [x.max_jump_cm for x in st]
+
+
+def _seam_vs_inside(posed: np.ndarray, seam: int, window: int = 15) -> tuple[float, float]:
+    """(largest joint step across the seam, largest joint step within +-window frames
+    around it, seam excluded), cm. A seam is continuous if it moves no more than the
+    motion itself does nearby."""
+    step = np.linalg.norm(np.diff(posed, axis=0), axis=-1).max(axis=1) * 100.0      # (T-1,)
+    i = seam - 1
+    inside = np.r_[step[max(0, i - window):i], step[i + 1:i + 1 + window]]
+    return float(step[i]), float(inside.max())
+
+
+def _bone_steps_deg(packets: list[list]) -> np.ndarray:
+    """Per consecutive packet pair, the largest bone rotation change (deg)."""
+    q = np.array([[a[1 + 7 * k + 3: 1 + 7 * k + 7] for k in range(60)] for a in packets])   # (P, 60, 4)
+    dots = np.abs(np.sum(q[1:] * q[:-1], axis=-1)).clip(0.0, 1.0)
+    return np.degrees(2.0 * np.arccos(dots)).max(axis=1)
+
+
+def check_queue(rt: Retargeter, rep: Report) -> None:
+    print("\n9. Seamless queue (timeline, scheduler, timeline player; mock generator)")
+    req = lambda p, sec=2.0: GenerationRequest.build(p, 0, sec)          # noqa: E731
+    quiet = MotionQueueConfig(idle_prompt=None, initial_latency_s=0.1)
+
+    # -- append: every segment continues the frames before it ------------------------
+    gen = MockSegmentGenerator(rt)
+    buf = TimelineBuffer()
+    sch = MotionScheduler(gen, buf, quiet)
+    for p in ("A person walks forward", "A person waves", "A person turns around"):
+        sch.append(req(p))
+    while sch.process_one():
+        pass
+    segs = list(buf.segments)
+    contiguous = [s.start for s in segs] == [0, 60, 120] and buf.tail == 180
+    hist_ok = (gen.requests[0].history is None and all(
+        gen.requests[i].history.digest() == buf.history_window(segs[i].start, 8).digest() for i in (1, 2)))
+    rep.check(contiguous and hist_ok,
+              f"append: 3 segments back to back (starts {[s.start for s in segs]}); the first is plain, each "
+              f"later one's history is exactly the 8 timeline frames before it")
+    chained = buf.source_frames(0, 180)
+    jumps = _seam_jumps_cm(chained, [60, 120])
+    plain = [MockSegmentGenerator(rt).generate(r).source for r in (req("A person walks forward"),
+                                                                    req("A person waves"), req("A person turns around"))]
+    cat = contract.KimodoClip(**{k: np.concatenate([getattr(c, k) for c in plain]) for k in
+                                 ("global_rot_mats", "root_positions", "posed_joints", "foot_contacts")},
+                              fps=30.0, bone_order_names=plain[0].bone_order_names)
+    base_jumps = _seam_jumps_cm(cat, [60, 120])
+    vs = [_seam_vs_inside(chained.posed_joints, k) for k in (60, 120)]
+    rep.check(all(j <= 1.5 * m for j, m in vs) and max(base_jumps) > 4 * max(jumps),
+              f"chained seams are continuous: largest joint step across them "
+              f"{', '.join(f'{j:.1f}' for j, _m in vs)} cm vs {', '.join(f'{m:.1f}' for _j, m in vs)} cm within "
+              f"15 frames (the same segments generated independently jump {max(base_jumps):.0f} cm)")
+
+    a, b = segs[0], segs[1]
+    sampled = buf.sample(59.5)[1]
+    mid = (a.motion.pelvis_pos[-1] + b.motion.pelvis_pos[0]) / 2.0
+    across = buf.source_frames(55, 65)
+    rep.check(np.allclose(sampled, mid, atol=1e-4) and np.array_equal(across.posed_joints[:5], a.source.posed_joints[-5:])
+              and np.array_equal(across.posed_joints[5:], b.source.posed_joints[:5]),
+              "the buffer reads and slerps across a segment boundary (frame 59.5 = halfway between the two)")
+
+    # -- interrupt: the cut, frames before it untouched -------------------------------
+    buf.playhead = 10.0
+    sch.latency_s = 0.1                                   # safety = ceil(3) + 6 = 9 frames
+    before = buf.source_frames(0, 20).posed_joints.copy()
+    sch.interrupt(req("A person jumps", 1.0))
+    sch.process_one()
+    s_new = buf.segments[-1]
+    rep.check(s_new.start == 20 and buf.tail == 50 and np.array_equal(buf.source_frames(0, 20).posed_joints, before)
+              and gen.requests[-1].history.digest() == buf.history_window(20, 8).digest(),
+              f"interrupt at playhead 10 with 9 frames of safety: cut at frame {s_new.start}, the 160 unplayed "
+              f"frames after it replaced, everything before it untouched")
+
+    # -- a late arrival is discarded, then spliced further on -------------------------
+    moved = []
+
+    def late_once(r):
+        if not moved:
+            moved.append(buf.playhead)
+            time.sleep(0.3)                                 # slower than the 0.1 s estimate ...
+            buf.playhead = 31.5                             # ... so the player reached the cut (32)
+        return None
+    gen.hook = late_once
+    sch.latency_s = 0.1
+    est0 = sch.latency_s
+    buf.playhead = 22.0
+    sch.interrupt(req("A person sits down", 1.0))
+    sch.process_one()
+    gen.hook = None
+    kinds = [k for k, _t in sch.events][-2:]
+    last = buf.segments[-1]
+    rep.check(kinds == ["late", "spliced"] and last.start > 31 and sch.latency_s > est0
+              and last.meta.get("mode") == "interrupt",
+              f"interrupt arriving after the player reached its cut (cut 32, playhead 31.5 -> late): discarded, "
+              f"latency estimate {est0:.2f} -> {sch.latency_s:.2f} s, spliced again at frame {last.start}")
+
+    # -- idle filler, replaced by the next prompt ------------------------------------
+    gen2 = MockSegmentGenerator(rt)
+    buf2 = TimelineBuffer()
+    sch2 = MotionScheduler(gen2, buf2, MotionQueueConfig(initial_latency_s=0.1, low_water_s=1.5, idle_seconds=3.0))
+    sch2.append(req("A person walks forward"))
+    sch2.process_one()
+    nothing = sch2.idle_job() is None                      # 1.97 s unplayed: above low water (1.5 s)
+    buf2.playhead = 40.0
+    sch2.process_one()
+    idle = buf2.segments[-1]
+    buf2.playhead = 45.0
+    sch2.latency_s = 0.1                                   # earliest cut 46 + 9 = 55: before the idle
+    idle_tail = buf2.tail
+    sch2.append(req("A person waves"))
+    sch2.process_one()
+    wave = buf2.segments[-1]
+    rep.check(nothing and idle.meta.get("idle") and idle.start == 60 and wave.start == 60
+              and idle_tail == 150 and not wave.meta.get("idle"),
+              f"idle filler below low water (frames {idle.start}..{idle.end - 1}); a prompt then replaces its "
+              f"unplayed part from frame {wave.start} instead of waiting behind it")
+
+    # -- a failure leaves the timeline alone, and holds the idle filler off ----------
+    gen2.hook = lambda r: SparkUnavailable("connection refused")
+    tail = buf2.tail
+    sch2.append(req("A person bows"))
+    sch2.process_one()
+    gen2.hook = None
+    buf2.playhead = buf2.tail - 5.0
+    rep.check(sch2.events[-1][0] == "failed" and buf2.tail == tail and sch2.idle_job() is None,
+              f"a failed request: one line ({sch2.events[-1][1][:60]}...), timeline unchanged, no idle request "
+              f"for {sch2.config.failure_backoff_s:.0f} s")
+
+    # -- the length limit counts the history ------------------------------------------
+    sch2._backoff_until = 0.0
+    sch2.append(req("A person dances", 10.0))
+    sch2.process_one()
+    r = gen2.requests[-1]
+    rep.check(r.history_frames == 8 and r.total_frames == contract.MAX_TOTAL_FRAMES,
+              f"10 s behind an 8-frame history is clipped to {r.num_frames} new frames (Kimodo's "
+              f"{contract.MAX_TOTAL_FRAMES} per call)")
+
+    # -- the player, on a synthetic clock --------------------------------------------
+    sender, log = _capturing_sender()
+    empty = TimelineBuffer()
+    pl = TimelinePlayer(sender, empty)
+    for _ in range(5):
+        pl.tick(1 / 60)
+    rep.check(not log.packets, "an empty timeline sends nothing")
+
+    buf3 = TimelineBuffer()
+    sch3 = MotionScheduler(MockSegmentGenerator(rt), buf3, quiet)
+    for p in ("A person walks forward", "A person waves"):
+        sch3.append(req(p, 1.0))
+    while sch3.process_one():
+        pass
+    events: list[tuple[str, str]] = []
+    pl = TimelinePlayer(sender, buf3, on_event=lambda k, t: events.append((k, t)))
+    for _ in range(118):                                  # 60 frames at 30 fps = 2 s = 120 ticks
+        pl.tick(1 / 60)
+    pkts = [a for _t, a in log.packets]
+    steps = _bone_steps_deg(pkts)
+    seam_tick = 59                                         # frame 29.5 -> 30.0 lies around tick 59-60
+    seam_step = steps[seam_tick - 2: seam_tick + 2].max()
+    inside = np.r_[steps[5:50], steps[70:110]]
+    rep.check(len(pkts) == 118 and {len(a) for a in pkts} == {421} and all(a[0] == 1.0 for a in pkts)
+              and seam_step <= 2.0 * np.percentile(inside, 95),
+              f"the player slerps across the seam: largest bone step there {seam_step:.2f} deg/tick, "
+              f"inside the segments (95th pct) {np.percentile(inside, 95):.2f}; 421 floats, present=1")
+
+    for _ in range(90):                                    # past the end: 1.5 s more
+        pl.tick(1 / 60)
+    tail_pkts = [a for _t, a in log.packets][-60:]
+    frozen = max(_bone_steps_deg(tail_pkts)) < 1e-6
+    starved = [e for e in events if e[0] == "starved"]
+    sch3.append(req("A person turns around", 1.0))
+    sch3.process_one()
+    reached = False
+    for _ in range(80):
+        pl.tick(1 / 60)
+        reached = reached or buf3.playhead >= 60.0
+    rep.check(len(starved) == 1 and not frozen and pl.starved == 1 and reached,
+              f"starved: one event, the last segment loops (never a frozen pose); a segment appended "
+              f"meanwhile is played on into from the last segment's end")
+
+    n = len(log.packets)
+    pl.sending = False
+    for _ in range(10):
+        pl.tick(1 / 60)
+    held = [a for _t, a in log.packets[n:]]
+    pl.sending = True
+    pl.tick(1 / 60)
+    rep.check(len(held) == 1 and held[0][0] == 0.0 and log.packets[-1][1][0] == 1.0,
+              "mute: exactly one held present=0 frame, then silence; resume sends present=1")
+
+    # -- threads end to end ------------------------------------------------------------
+    sender, log = _capturing_sender()
+    buf4 = TimelineBuffer()
+    ev4: list[tuple[str, str]] = []
+    sch4 = MotionScheduler(MockSegmentGenerator(rt, latency_s=0.15), buf4,
+                           MotionQueueConfig(initial_latency_s=0.3, low_water_s=1.0, idle_seconds=1.5),
+                           on_event=lambda k, t: ev4.append((k, t)))
+    pl4 = TimelinePlayer(sender, buf4, on_event=lambda k, t: ev4.append((k, t)))
+    sch4.append(req("A person walks forward", 1.0))
+    sch4.start()
+    pl4.start()
+    time.sleep(0.6)
+    sch4.append(req("A person waves", 1.0))
+    time.sleep(0.5)
+    sch4.interrupt(req("A person jumps", 1.0))
+    time.sleep(2.0)
+    sch4.stop()
+    pl4.stop()
+    kinds = [k for k, _t in ev4]
+    gaps = np.diff([t for t, _a in log.packets])
+    idle_n = sum(1 for s in buf4.segments if s.meta.get("idle"))
+    rep.check("starved" not in kinds[1:] and kinds.count("spliced") >= 4 and idle_n >= 1
+              and float(np.median(gaps)) < 1.5 / 60 and log.packets[-1][1][0] == 0.0,
+              f"threads: {kinds.count('spliced')} segments spliced ({idle_n} idle) while playing, no starvation "
+              f"after the first, median gap {np.median(gaps) * 1e3:.1f} ms, the last packet present=0")
+
+    # -- a chained clip through the client and the fake server is cached --------------
+    with tempfile.TemporaryDirectory() as tmp, FakeKimodo() as fake:
+        lane = Lane(KimodoClient(fake.url), ClipCache(Path(tmp) / "cache"), rt)
+        spark = SparkSegmentGenerator(lane)
+        first = spark.generate(req("A person walks forward", 1.0))
+        hist = contract.MotionWindow.tail(first.source, 8)
+        creq = req("A person waves", 1.0).chained(hist)
+        second = spark.generate(creq)
+        n_req = fake.requests
+        again = spark.generate(creq)
+        both = np.concatenate([first.source.posed_joints, second.source.posed_joints])
+        j, m = _seam_vs_inside(both, first.num_frames)
+        rep.check(fake.requests == n_req == 2 and again.meta.get("from_cache") is True and j <= 1.5 * m,
+                  f"the fake server chains (seam step {j:.1f} cm vs {m:.1f} cm within 15 frames); the chained "
+                  f"clip is cached: asking again is a cache hit ({fake.requests} requests)")
+
+
+def check_loop_player_seams(rt: Retargeter, rep: Report) -> None:
+    print("\n9b. LoopPlayer, seamless (the GUI's player): hand-over across a chained seam, splice")
+    gen = MockSegmentGenerator(rt)
+    a = gen.generate(GenerationRequest.build("A person walks forward", 0, 1.0))
+    b = gen.generate(GenerationRequest.build("A person waves", 0, 1.0).chained(contract.MotionWindow.tail(a.source, 8)))
+
+    sender, log = _capturing_sender()
+    player = LoopPlayer(sender, loop=False)
+    starts: list[float] = []
+    player.on_start = lambda c: starts.append(time.perf_counter())
+    player.enqueue(a.motion, "A")
+    player.enqueue(b.motion, "B")
+    player.start()
+    player.finished.wait(4.0)
+    player.stop()
+    pkts = [x for _t, x in log.packets[:-1]]
+    steps = _bone_steps_deg(pkts)
+    k = int(round((starts[1] - starts[0]) * 60))            # the tick of the hand-over
+    near = steps[max(0, k - 3):k + 3]
+    local = float(np.median(np.r_[steps[max(0, k - 12):k - 3], steps[k + 3:k + 12]]))
+    span = starts[1] - starts[0]
+    # The old hand-over held the last frame for 1/30 s, then jumped: a ~zero step, then a
+    # double one (measured 11 deg/tick against a local median of ~5).
+    rep.check(abs(span - 1.0) < 0.03 and near.max() <= 1.5 * local and near.min() >= 0.3 * local,
+              f"a chained clip takes over at the end of the pass ({span:.3f} s for a 1 s clip, time carried "
+              f"over), no hold and no jump: bone steps there {near.min():.2f}-{near.max():.2f} deg/tick, "
+              f"around it (median) {local:.2f}")
+
+    # splice: refused once playback passed the cut, accepted before it.
+    sender, log = _capturing_sender()
+    player = LoopPlayer(sender, loop=True)
+    starts.clear()
+    player.on_start = lambda c: starts.append(time.perf_counter())
+    player.enqueue(a.motion, "A")
+    player.enqueue(b.motion, "queued")
+    player.start()
+    time.sleep(0.3)                                          # about frame 9
+    cur, pos = player.position()
+    late, _ = player.splice(b.motion, "late", cur, int(pos))
+    ok, drained = player.splice(b.motion, "B", cur, 21)      # 0.7 s
+    time.sleep(0.6)
+    player.stop()
+    took = starts[1] - starts[0] if len(starts) > 1 else float("inf")
+    rep.check(not late and ok and [c.label for c in drained] == ["queued"] and abs(took - 0.7) < 0.04
+              and player.current.label == "B",
+              f"splice: refused behind the playhead (frame {pos:.0f}); at frame 21 the pass ends there "
+              f"({took:.3f} s, 0.7 expected) and the spliced clip follows; the queued clip is handed back")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("clips", nargs="*", type=Path)
@@ -883,8 +1184,10 @@ def main() -> int:
     check_client(rt, rep)
     check_contract(rt, paths, rep)
     check_chaining(paths, rep)
+    check_queue(rt, rep)
+    check_loop_player_seams(rt, rep)
     check_clips(rt, paths, rest, rep)
-    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (tests 1-8; geometry offsets are a report)")
+    print(f"\n{'ALL PASS' if not rep.failures else f'{rep.failures} FAILURE(S)'} (tests 1-9; geometry offsets are a report)")
     return 1 if rep.failures else 0
 
 

@@ -30,8 +30,24 @@ If the next block is not ready when the current one ends, the current one loops 
 is (CLAUDE.md, procedural invariant 6: never a frozen pose). A failed block is skipped
 (right-click › Retry; Play retries every failed block).
 
-Playback is v1's plain playback, as in the Queue: hard cuts, no re-centring, heading
-alignment or crossfade - transitions are a later architectural step (Malte, 2026-12-09).
+Seamless (Malte, 2026-12-14; docs/seamless-motion-queue.md, "Sequencer"): every block is
+generated to continue the motion before it - a Kimodo request with the previous block's
+last N frames as its history - so the seams are continuous. What a block is generated
+from therefore depends on its place in the timeline:
+
+  auto-continue on   block 1 plain; block k continues block k-1's end. With "loop sequence"
+                     the last block also ENDS on block 1's first N frames (a closing
+                     window), and after the wrap block 1 plays from frame N.
+  auto-continue off  every block starts and ends on the same window - block 1's first N
+                     frames ("home"; block 1 is generated plainly once for it): each block
+                     loops onto itself seamlessly, and Continue / the wrap are seamless too.
+
+So a block is ready only if it was generated for its current place: a move, insert,
+delete, edit or retry, or toggling either mode, regenerates every block whose
+predecessor changed (in timeline order; a cache hit if that arrangement existed before).
+The block on air is never replaced while it plays. Continue takes effect at the end of
+the current pass - the seamless point. The block's ID is its chained clip's cache key
+(the same as its file in "Generated motion"), unknown (#······) until what it follows is.
 "Stay in place" is the Queue's rule (gui.held_in_place), applied when a block is handed
 to the player, so a change applies from the next block on.
 
@@ -51,6 +67,7 @@ event queue), like the Queue's GenerationWorker.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 import time
@@ -67,8 +84,9 @@ from procedural_animation.retarget import RetargetedMotion
 from remote_kimodo_service import kimodo_contract as contract
 from remote_kimodo_service.clip_cache import CacheEntry
 from remote_kimodo_service.kimodo_client import GenerationFailed, SparkUnavailable
-from remote_kimodo_service.kimodo_contract import ContractError, GenerationRequest
+from remote_kimodo_service.kimodo_contract import ContractError, GenerationRequest, MotionWindow
 from remote_kimodo_service.player import Clip
+from remote_kimodo_service.timeline import slice_motion
 
 MODULE_ROOT = Path(__file__).resolve().parent
 DEFAULT_SEQUENCE_DIR = MODULE_ROOT / "assets" / "kimodo" / "sequences"
@@ -123,10 +141,19 @@ class Block:
     source: str = ""                    # "spark", "server cache", "cache"
     gen_s: float | None = None          # GPU time on the Spark (the original one, for cached clips)
     error: str = ""
+    # Seamless: `made` is the (chained) request `motion`/`clip` were generated from; the
+    # block is ready when it equals what its place needs now (`target_key`, set by
+    # SequencerLane._refresh_states). base_*: block 1's plain clip, the "home" window of
+    # auto-continue off.
+    made: GenerationRequest | None = None
+    clip: contract.KimodoClip | None = None
+    base_made: GenerationRequest | None = None
+    base_clip: contract.KimodoClip | None = None
+    target_key: str | None = None
 
     @property
     def ident(self) -> str:
-        return block_id(self.request)
+        return "#" + self.target_key[:6] if self.target_key else "#······"
 
     @property
     def title(self) -> str:
@@ -139,10 +166,13 @@ class Block:
         return self.request.num_frames / contract.KIMODO_FPS
 
 
-def fetch_info(lane: Lane, req: GenerationRequest) -> tuple[RetargetedMotion, dict]:
+def fetch_info(lane: Lane, req: GenerationRequest) -> tuple[RetargetedMotion, dict, contract.KimodoClip | None]:
     """Lane.fetch_detailed() (cache -> Spark -> validate -> retarget -> cache write), and
-    where the clip came from - the same reading as gui.timing_from_fetched."""
+    where the clip came from - the same reading as gui.timing_from_fetched. A contract-v1
+    cache file cannot be continued (no smoothed root): asked for again."""
     f = lane.fetch_detailed(req)
+    if f.clip is not None and f.clip.smooth_root_pos is None:
+        f = lane.fetch_detailed(req, refresh=True)
     r, meta = f.result, f.meta
     if r is None:
         info = dict(source="cache", gen_s=meta.get("generation_s"))
@@ -150,7 +180,7 @@ def fetch_info(lane: Lane, req: GenerationRequest) -> tuple[RetargetedMotion, di
         info = dict(source="server cache", gen_s=meta.get("generation_s"))
     else:
         info = dict(source="spark", gen_s=r.generation_s if r.generation_s is not None else meta.get("generation_s"))
-    return f.motion, info
+    return f.motion, info, f.clip
 
 
 class SequencerLane:
@@ -189,6 +219,7 @@ class SequencerLane:
         self.auto_continue = True
         self.loop_sequence = True
         self.stay_in_place = False
+        self.history_frames = contract.DEFAULT_HISTORY_FRAMES
         # The session (Play .. Stop / end / release).
         self.active = False
         self.started = False                    # a block has gone on air in this session
@@ -202,6 +233,8 @@ class SequencerLane:
         self._skip_sent: int | None = None      # the block a Continue already asked the player to cut to
         self._resume_at = 0                     # where "next" is looked for when no block is on air
         self._in_player: dict[int, tuple[int, RetargetedMotion]] = {}   # id(motion) -> (uid, motion)
+        self._pending_source: RetargetedMotion | None = None   # the motion behind the queued clip
+        self._wrapped: tuple[int, RetargetedMotion] | None = None      # block 1 from frame N, by id(source)
         self._closed = False
         threading.Thread(target=self._run, name="sequencer-generation", daemon=True).start()
 
@@ -316,8 +349,9 @@ class SequencerLane:
             self.continue_requested, self._skip_sent = False, None
 
     def continue_(self) -> str | None:
-        """Continue: cut to the next block now, or as soon as it is ready. Returns 'end'
-        when there is no next block (loop sequence off, last block): gui.py then stops."""
+        """Continue: the next block follows at the end of the current pass (the seamless
+        point), or as soon as it is ready. Returns 'end' when there is no next block (loop
+        sequence off, last block): gui.py then stops."""
         if not (self.active and self.started):
             return None
         nxt = self._next_index()
@@ -361,19 +395,27 @@ class SequencerLane:
         self.playing_since, self.playing_speed = t_start, speed
         if self.pending_uid == uid:
             self.pending_uid, self._pending_version = None, -1
-        if uid == self._skip_sent:      # the Continue it was asked for has happened
-            self.continue_requested, self._skip_sent = False, None
+        self.continue_requested, self._skip_sent = False, None   # a new block is on air: Continue done
         self._in_player = {k: v for k, v in self._in_player.items()
                            if k == motion_id or v[0] == self.pending_uid}
         self._schedule()
         return True
 
-    def on_fetched(self, uid: int, version: int, motion: RetargetedMotion, info: dict) -> None:
-        block = self.find(uid)
-        if block is None or block.version != version:
-            return          # deleted or edited meanwhile: the clip is in the cache, that is all
-        block.motion, block.state = motion, READY
-        block.source, block.gen_s, block.error = info.get("source", ""), info.get("gen_s"), ""
+    def on_fetched(self, uid: int, version: int, motion: RetargetedMotion, info: dict,
+                   clip: contract.KimodoClip | None = None, made: GenerationRequest | None = None,
+                   kind: str = "play") -> None:
+        with self.lock:
+            block = self.find(uid)
+            if block is None or block.version != version:
+                return      # deleted or edited meanwhile: the clip is in the cache, that is all
+            plain = made is None or (made.history is None and made.closing is None)
+            if kind == "base" or plain:
+                block.base_made, block.base_clip = made or block.request, clip
+            if kind == "play":
+                block.motion, block.clip, block.made = motion, clip, made or block.request
+                block.source, block.gen_s, block.error = info.get("source", ""), info.get("gen_s"), ""
+            block.state = PENDING           # _refresh_states: READY if it fits its place now
+            self._refresh_states()
         self._schedule()
 
     def on_failed(self, uid: int, version: int, message: str) -> None:
@@ -384,6 +426,72 @@ class SequencerLane:
         self._schedule()
 
     # ---- what follows what ---------------------------------------------------------------
+
+    def _self_loop_mode(self) -> bool:
+        """Every block loops onto itself (auto-continue off; or one block that loops)."""
+        return not self.auto_continue or (len(self.blocks) == 1 and self.loop_sequence)
+
+    def _fit(self, req: GenerationRequest, history: MotionWindow) -> GenerationRequest:
+        room = contract.MAX_TOTAL_FRAMES - history.num_frames
+        return dataclasses.replace(req, num_frames=min(req.num_frames, room)) if req.num_frames > room else req
+
+    def _window(self, clip: contract.KimodoClip | None, head: bool) -> MotionWindow | None:
+        if clip is None or clip.smooth_root_pos is None:
+            return None
+        n = min(self.history_frames, clip.num_frames)
+        return MotionWindow.head(clip, n) if head else MotionWindow.tail(clip, n)
+
+    def _targets(self) -> list[GenerationRequest | None]:
+        """Under lock: the request each block needs for its place now; None while what it
+        depends on is not generated (or failed)."""
+        n = len(self.blocks)
+        out: list[GenerationRequest | None] = [None] * n
+        if not n:
+            return out
+        if self._self_loop_mode():
+            b0 = self.blocks[0]
+            ok = b0.base_made is not None and b0.base_made.cache_key() == b0.request.cache_key()
+            home = self._window(b0.base_clip, head=True) if ok else None
+            if home is None:
+                return out
+            return [self._fit(b.request, home).chained(home, home) for b in self.blocks]
+        for i, b in enumerate(self.blocks):
+            if i == 0:
+                t = b.request
+            else:
+                p = self.blocks[i - 1]
+                # The block on air is never replaced, so what follows it continues it as it plays.
+                usable = (p.uid == self.playing_uid and self.started and p.clip is not None) \
+                    or self._fits(p, out[i - 1])
+                hist = self._window(p.clip, head=False) if usable else None
+                t = self._fit(b.request, hist).chained(hist) if hist is not None else None
+            if t is not None and i == n - 1 and n >= 2 and self.loop_sequence:
+                # The last block ends on block 1's first frames: the wrap is seamless.
+                b0 = self.blocks[0]
+                close = self._window(b0.clip, head=True) if self._fits(b0, out[0]) else None
+                t = t.chained(t.history, close) if close is not None else None
+            out[i] = t
+        return out
+
+    @staticmethod
+    def _fits(b: Block, target: GenerationRequest | None) -> bool:
+        return target is not None and b.made is not None and b.made.cache_key() == target.cache_key()
+
+    def _needs_base(self) -> bool:
+        b0 = self.blocks[0] if self.blocks else None
+        return (b0 is not None and self._self_loop_mode() and b0.state != FAILED
+                and (b0.base_made is None or b0.base_made.cache_key() != b0.request.cache_key()))
+
+    def _refresh_states(self) -> list[GenerationRequest | None]:
+        """Under lock: READY = generated for its place now (or on air); else PENDING."""
+        targets = self._targets()
+        for b, t in zip(self.blocks, targets):
+            b.target_key = t.cache_key() if t is not None else None
+            if b.state in (GENERATING, FAILED):
+                continue
+            on_air = b.uid == self.playing_uid and self.started and b.motion is not None
+            b.state = READY if (self._fits(b, t) or on_air) else PENDING
+        return targets
 
     def playing_block(self) -> Block | None:
         return self.find(self.playing_uid) if self.started else None
@@ -418,14 +526,19 @@ class SequencerLane:
         player = self.procedural.player
         if player is None or self.procedural.busy:
             return      # retried on the next tick
+        with self.lock:
+            self._refresh_states()
+            self._cv.notify()
         nxt = self.next_block()
         want: Block | None = None
-        cut = False
-        if nxt is not None and nxt.state == READY:
+        if nxt is not None and nxt.state == READY and (nxt.uid != self.playing_uid or not self.started):
             if not self.started:
                 want = nxt                       # the player is idle: it starts at once
-            elif nxt.uid != self.playing_uid and (self.auto_continue or self.continue_requested):
-                want, cut = nxt, self.continue_requested
+            elif self.auto_continue or self.continue_requested:
+                # READY means generated for its place: it continues the block on air (or, in
+                # auto-continue off, starts on the same home window the block on air ends
+                # on). Queued, it takes over at the end of the pass - Continue included.
+                want = nxt
         if nxt is not None and nxt.uid == self.playing_uid:
             self.continue_requested = False      # nothing else to go to: it just loops
         # Loop the block on air - unless it is the last of a sequence that does not loop,
@@ -433,16 +546,9 @@ class SequencerLane:
         player.loop = not (self.started and nxt is None and self.auto_continue)
         if want is None:
             self._set_pending(None)
-        elif want.uid != self.pending_uid or want.version != self._pending_version:
+        elif (want.uid != self.pending_uid or want.version != self._pending_version
+              or self._motion_for(want) is not self._pending_source):
             self._set_pending(want)
-        if cut and self.pending_uid is not None and self._skip_sent != self.pending_uid:
-            # Once per Continue: the clip is in the player's queue (rearrange is
-            # synchronous), so the player takes it on its next tick (<= 1/60 s). Asking
-            # again on a later tick could leave a skip flag set after the NEXT block was
-            # queued, and cut that one short. continue_requested stays set until the clip
-            # is on air (on_started), or the next tick would take it back out first.
-            self._skip_sent = self.pending_uid
-            player.skip()
 
     def _set_pending(self, block: Block | None) -> None:
         """Make the player's queue hold exactly `block` (or nothing). rearrange() drains and
@@ -451,8 +557,10 @@ class SequencerLane:
         if block is None and self.pending_uid is None:
             return
         clip = None
+        self._pending_source = self._motion_for(block) if block is not None else None
         if block is not None:
-            motion = self.hold(block.motion) if self.stay_in_place else block.motion
+            motion = self._pending_source
+            motion = self.hold(motion) if self.stay_in_place else motion
             self._in_player[id(motion)] = (block.uid, motion)   # keeps it alive: its id() stays unique
             clip = Clip(motion, f"{block.ident} {block.title}")
         ours = self._in_player
@@ -461,20 +569,44 @@ class SequencerLane:
         self.pending_uid = block.uid if block is not None else None
         self._pending_version = block.version if block is not None else -1
 
+    def _motion_for(self, block: Block) -> RetargetedMotion | None:
+        """What to queue for `block`: its motion - or, for block 1 right after the last block
+        of a looping sequence (which ended on block 1's first N frames), block 1 from frame N."""
+        m = block.motion
+        if (m is None or not self.started or self._self_loop_mode() or not self.loop_sequence
+                or len(self.blocks) < 2 or block is not self.blocks[0]):
+            return m
+        last = self.blocks[-1]
+        if last.uid != self.playing_uid or last.made is None or last.made.closing is None:
+            return m
+        n = last.made.closing.num_frames
+        if self._wrapped is None or self._wrapped[0] != id(m):
+            self._wrapped = (id(m), slice_motion(m, n, m.num_frames))
+        return self._wrapped[1]
+
     # ---- the generation thread ------------------------------------------------------------
 
-    def _take_job(self) -> tuple[int, int, GenerationRequest] | None:
-        """Under lock: the first block not generated yet, from the one on air onwards, then
-        the ones before it. Only while a session runs."""
+    def _take_job(self) -> tuple[int, int, GenerationRequest, str] | None:
+        """Under lock: the first block not generated for its place yet, from the one on air
+        onwards, then the ones before it - only those whose predecessor is ready (the
+        chain is generated in order). Never the block on air. Only while a session runs."""
         if not self.active or not self.blocks:
+            return None
+        targets = self._refresh_states()
+        if self._needs_base():
+            b0 = self.blocks[0]
+            if b0.state != GENERATING:
+                b0.state, b0.started_at = GENERATING, time.perf_counter()
+                return b0.uid, b0.version, b0.request, "base"
             return None
         n = len(self.blocks)
         start = self._start_of_search() % n if n else 0
         for k in range(n):
-            b = self.blocks[(start + k) % n]
-            if b.state == PENDING:
+            i = (start + k) % n
+            b, t = self.blocks[i], targets[i]
+            if b.state == PENDING and t is not None and not (b.uid == self.playing_uid and self.started):
                 b.state, b.started_at = GENERATING, time.perf_counter()
-                return b.uid, b.version, b.request
+                return b.uid, b.version, t, "play"
         return None
 
     def _run(self) -> None:
@@ -485,9 +617,9 @@ class SequencerLane:
                     self._cv.wait(0.5)    # also re-checks now and then: active is set without notify in tests
                 if self._closed:
                     return
-            uid, version, req = job
+            uid, version, req, kind = job
             try:
-                motion, info = fetch_info(self.get_lane(), req)
+                motion, info, clip = fetch_info(self.get_lane(), req)
             except SparkUnavailable as e:
                 self.post("seq_failed", (uid, version, f"Spark not reachable: {e}"))
                 self.post("spark_down", str(e))
@@ -498,7 +630,7 @@ class SequencerLane:
             except Exception as e:  # noqa: BLE001 - one line in the GUI, never a dead thread
                 self.post("seq_failed", (uid, version, f"{type(e).__name__}: {e}"))
                 continue
-            self.post("seq_fetched", (uid, version, motion, info))
+            self.post("seq_fetched", (uid, version, motion, info, clip, req, kind))
 
     def close(self) -> None:
         with self._cv:
@@ -557,9 +689,11 @@ def _elide(text: str, chars: int) -> str:
 
 @dataclass
 class _Tile:
-    request: GenerationRequest
+    request: GenerationRequest      # the plain request (a dropped tile is generated for its new place)
     gen_s: float | None
     created: str
+    ident: str = ""                 # "#xxxxxx" from the cache file's name: the clip's own key
+    chained: bool = False           # generated to continue something (shown with a ↪)
 
 
 class SequencerView:
@@ -1148,14 +1282,17 @@ class SequencerView:
             except ValueError:
                 continue
             gen = e.meta.get("generation_s")
-            tiles.append(_Tile(req, gen if isinstance(gen, (int, float)) else None, str(e.meta.get("created") or "")))
+            key = e.path.stem.rsplit("__", 1)[-1]
+            chained = bool(e.meta.get("history_frames") or e.meta.get("closing_frames"))
+            tiles.append(_Tile(req, gen if isinstance(gen, (int, float)) else None, str(e.meta.get("created") or ""),
+                               "#" + key[:6], chained))
         self._tiles = tiles
         self._layout_tiles()
 
     def _visible_tiles(self) -> list[int]:
         f = self.filter_var.get().strip().lower()
         return [i for i, tile in enumerate(self._tiles)
-                if not f or f in tile.request.prompt.lower() or f.lstrip("#") in block_id(tile.request)]
+                if not f or f in tile.request.prompt.lower() or f.lstrip("#") in tile.ident]
 
     def _layout_tiles(self) -> None:
         c, t = self.lib, self.t
@@ -1176,7 +1313,7 @@ class SequencerView:
             x1, y1 = x0 + self.TILE_W, y0 + self.TILE_H
             c.create_rectangle(x0, y0, x1, y1, fill=t["input"], outline=t["border"])
             req = tile.request
-            c.create_text(x0 + 6, y0 + 4, anchor="nw", text=block_id(req), fill=t["accent"], font=t["font_mono_bold"])
+            c.create_text(x0 + 6, y0 + 4, anchor="nw", text=tile.ident + ("↪" if tile.chained else ""), fill=t["accent"], font=t["font_mono_bold"])
             c.create_text(x0 + 66, y0 + 4, anchor="nw", text=self._fit(req.prompt, "font_ui", self.TILE_W - 72),
                           fill=t["fg"], font=t["font_ui"])
             gen = f" · {tile.gen_s:.1f} s gen" if tile.gen_s is not None else ""
@@ -1211,7 +1348,7 @@ class SequencerView:
             g.overrideredirect(True)
             g.attributes("-topmost", True)
             tile = self._tiles[i]
-            tk.Label(g, text=f"{block_id(tile.request)}  {_elide(tile.request.prompt, 30)}", bg=t["accent_dim"],
+            tk.Label(g, text=f"{tile.ident}  {_elide(tile.request.prompt, 30)}", bg=t["accent_dim"],
                      fg=t["fg"], font=t["font_ui"], padx=8, pady=4).pack()
             self._ghost = g
         self._ghost.geometry(f"+{e.x_root + 12}+{e.y_root + 8}")

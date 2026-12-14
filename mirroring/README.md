@@ -15,7 +15,9 @@ for the "sinking head" it fixes.
 - **Generated motion** (§9): type a prompt on the laptop; NVIDIA Kimodo generates
   the motion on the DGX Spark; the clip is cached, retargeted onto Manny on Windows
   and played into Unreal through the **same** two channels. Verified driving the
-  MetaHuman. Playback is deliberately plain for now (loop, hard cut between clips).
+  MetaHuman. Since 2026-12-14 consecutive clips are chained (each continues the end of the
+  one before it), so the Queue, the Sequencer and the REPL play without cuts
+  (`docs\seamless-motion-queue.md`).
 
 **Target engine:** Unreal Engine 5.8
 
@@ -294,8 +296,11 @@ cache and Spark settings as the Queue.
 - **One player, the last one used wins:** Play in the Sequencer ends the Queue's session;
   queuing a clip in the Queue ends the sequence (its block on air loops until that clip
   takes over).
-- Plain playback, as in the Queue: hard cuts between blocks, no re-centring or crossfade
-  yet - a block may start somewhere else, facing elsewhere. Transitions are a later step.
+- Seamless (2026-12-14): each block is generated to continue the block before it; with
+  *loop sequence* the last block ends on block 1's first frames. With auto-continue off every
+  block starts and ends on block 1's first frames, so it loops onto itself and Continue (at
+  the end of the pass) is seamless too. A change in order or mode generates the affected
+  blocks again; the block on air is never replaced. IDs are the chained clips' cache keys.
 
 #### The status report: both lanes, each muted on its own (2026-10-16)
 
@@ -928,9 +933,10 @@ the player's queue.
 - **Sampling:** `RetargetedMotion.sample(t)` slerps every bone's local rotation
   between the two neighbouring 30 fps source frames, lerps the pelvis and slerps the
   head, so 30 fps clips play smoothly at 60 Hz. `--speed` scales `t`.
-- **Queue, v1 (deliberately plain):** the current clip **loops**. A clip that arrives
-  waits until the current pass ends and then takes over as a hard cut (`/next` cuts
-  at once). Clips play exactly as retargeted: no re-centring, no heading alignment,
+- **Queue:** the current clip **loops**. A clip that arrives waits until the current pass
+  ends and then takes over; since 2026-12-14 a chained clip continues the last frame
+  (slerped hand-over, no held frame), and *Interrupt* splices one in mid-clip (`/next` and
+  `--plain` still cut at once). Clips play exactly as retargeted: no re-centring, no heading alignment,
   no crossfade, no idle loop, so a new clip may start elsewhere and facing elsewhere.
   Those layers come next (§10). Before the first clip arrives nothing is sent.
   One-shot mode plays its clip once (or loops with `--loop`) and exits.
@@ -1025,7 +1031,8 @@ taking over, JSON).
   0.1–0.5° (measured 2026-10-13, §10), so a raised or bowed head on the MetaHuman is in the
   generated motion: some prompts and seeds stand with the head 20–25° up. Judge heads
   from eye height; a camera at chest height looks up under the chin.
-- **No transitions yet:** hard cuts, no re-centring (§9.10).
+- **Transitions:** chained clips are seamless (2026-12-14); library clips, Next and stay in
+  place still cut; no re-centring (§9.10).
 - **Hands** are Kimodo's static relaxed pose; **no face** animation (neutral
   blendshapes); max **10 s** per prompt; 30 fps source.
 - **The Spark is shared** (another user is logged in): a busy GPU shows up as
@@ -1094,8 +1101,8 @@ Generated-motion lane:
   (fresh and cached clips, queue, library, loop, stay in place). Still open, with the
   camera: both lanes at once, Stop/Resume sending, and what Manny and the MetaHuman do
   on a held present=0 frame.
-- **Chaining** (`first_frame`, reserved in the request schema): a full-body keyframe
-  constraint on frame 0 so consecutive clips continue without a cut.
+- **Chaining: built 2026-12-14** (contract v2 `history`/`closing`, replacing the reserved
+  `first_frame`): to be run against the Spark and in Unreal.
 - **Later phases:** ARDY-Core streaming (prompt changes mid-motion), a mixer with the
   webcam lane ("AI body, webcam face and hands"), ARDY-SOMA when released.
 
