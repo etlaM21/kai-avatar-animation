@@ -1,0 +1,40 @@
+{
+  "format": "kai-sequence",
+  "version": 1,
+  "saved": "2026-12-15T11:54:27",
+  "settings": {
+    "auto_continue": true,
+    "loop_sequence": true,
+    "stay_in_place": false
+  },
+  "blocks": [
+    {
+      "prompt": "A person steps forward and bows down in a theatre",
+      "seed": 0,
+      "num_frames": 150,
+      "steps": 33,
+      "model": "Kimodo-SOMA-RP-v1.1"
+    },
+    {
+      "prompt": "A person waving their right hand and turning around",
+      "seed": 0,
+      "num_frames": 90,
+      "steps": 33,
+      "model": "Kimodo-SOMA-RP-v1.1"
+    },
+    {
+      "prompt": "A person makes a backflip and lands it cleanly",
+      "seed": 0,
+      "num_frames": 150,
+      "steps": 33,
+      "model": "Kimodo-SOMA-RP-v1.1"
+    },
+    {
+      "prompt": "A person bows down",
+      "seed": 0,
+      "num_frames": 150,
+      "steps": 33,
+      "model": "Kimodo-SOMA-RP-v1.1"
+    }
+  ]
+}
